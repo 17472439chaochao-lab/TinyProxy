@@ -13,7 +13,7 @@ use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecMod
 use tinyproxy_core::config::{generate_config, load_settings, save_settings, Mode, Settings};
 use tinyproxy_core::core_download::{download_core, format_bytes, DownloadProgress};
 use tinyproxy_core::core_proc::{cleanup_stale_core, find_core_binary, CoreProcess};
-use tinyproxy_core::ip_info::{lookup_host_region, IpRegionInfo};
+use tinyproxy_core::geo::{ensure_geoip_db, lookup_region, region_from_name};
 use tinyproxy_core::latency::measure_tcp_latency;
 use tinyproxy_core::node::{
     load_nodes, load_subscriptions, save_nodes, save_subscriptions, Node, SubscriptionSource,
@@ -438,31 +438,50 @@ fn start_core(
     }
 }
 
+/// Region detection, fully local: node-name parsing first (results
+/// sent immediately), remaining nodes resolved via the offline
+/// DB-IP database in a background thread. No server list leaves
+/// the machine. IP geolocation data by DB-IP (CC BY 4.0).
 fn spawn_region_lookups(
-    targets: Vec<(usize, String)>,
+    targets: Vec<(usize, String, String)>,
     generation: u64,
-    tx: &std::sync::mpsc::Sender<(u64, usize, Result<IpRegionInfo, String>)>,
+    data_dir: PathBuf,
+    tx: &std::sync::mpsc::Sender<(u64, usize, Option<String>)>,
 ) {
     if targets.is_empty() {
         return;
     }
-    // Single sequential queue with spacing: ip-api free tier is rate
-    // limited, and one thread per node got throttled immediately.
+    let mut pending = Vec::new();
+    for (idx, name, server) in targets {
+        match region_from_name(&name) {
+            Some(label) => {
+                let _ = tx.send((generation, idx, Some(label)));
+            }
+            None => pending.push((idx, server)),
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let mut cache: std::collections::HashMap<String, Result<IpRegionInfo, String>> =
+        // Downloads/refreshes the database if missing or stale;
+        // failure keeps name-only results.
+        if ensure_geoip_db(&data_dir).is_none() {
+            return;
+        }
+        let mut cache: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
-        for (idx, server) in targets {
-            let res = match cache.get(&server) {
+        for (idx, server) in pending {
+            let label = match cache.get(&server) {
                 Some(cached) => cached.clone(),
                 None => {
-                    let res = lookup_host_region(&server);
-                    cache.insert(server.clone(), res.clone());
-                    std::thread::sleep(Duration::from_millis(300));
-                    res
+                    let label = lookup_region(&data_dir, &server);
+                    cache.insert(server.clone(), label.clone());
+                    label
                 }
             };
-            if tx.send((generation, idx, res)).is_err() {
+            if label.is_some() && tx.send((generation, idx, label)).is_err() {
                 break;
             }
         }
@@ -506,7 +525,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (latency_tx, latency_rx) = std::sync::mpsc::channel::<(u64, usize, LatencyState)>();
     let (fetch_tx, fetch_rx) = std::sync::mpsc::channel::<FetchResult>();
     let (core_log_tx, core_log_rx) = std::sync::mpsc::channel::<String>();
-    let (ip_tx, ip_rx) = std::sync::mpsc::channel::<(u64, usize, Result<IpRegionInfo, String>)>();
+    let (ip_tx, ip_rx) = std::sync::mpsc::channel::<(u64, usize, Option<String>)>();
     let (download_tx, download_rx) = std::sync::mpsc::channel::<DownloadProgress>();
 
     let state = Rc::new(RefCell::new(AppState {
@@ -531,14 +550,14 @@ fn main() -> Result<(), slint::PlatformError> {
     // Auto-detect region for any persisted nodes missing a cached region.
     {
         let s = state.borrow();
-        let pending: Vec<(usize, String)> = s
+        let pending: Vec<(usize, String, String)> = s
             .nodes
             .iter()
             .enumerate()
             .filter(|(_, n)| n.region.is_none())
-            .map(|(i, n)| (i, n.server.clone()))
+            .map(|(i, n)| (i, n.name.clone(), n.server.clone()))
             .collect();
-        spawn_region_lookups(pending, s.list_generation, &ip_tx);
+        spawn_region_lookups(pending, s.list_generation, s.data_dir.clone(), &ip_tx);
     }
 
     // Intercept window close button: minimize to tray if enabled in settings.
@@ -623,7 +642,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     duplicates += 1;
                     continue;
                 }
-                new_targets.push((start_idx + added, node.server.clone()));
+                new_targets.push((start_idx + added, node.name.clone(), node.server.clone()));
                 s.latencies.push(latency_from_node(&node));
                 s.nodes.push(node);
                 added += 1;
@@ -641,7 +660,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 if s.active_group != ALL_GROUP && s.active_group != LOCAL_GROUP {
                     s.active_group = LOCAL_GROUP.to_string();
                 }
-                spawn_region_lookups(new_targets, gen, &ip_tx);
+                spawn_region_lookups(new_targets, gen, s.data_dir.clone(), &ip_tx);
             }
             let status_msg = format!(
                 "已导入 {added} 个节点至「{LOCAL_GROUP}」（共 {} 个）{}{}",
@@ -1156,11 +1175,12 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(node) = s.nodes.get_mut(idx_usize) else {
                 return;
             };
+            let name_changed = node.name != name;
             node.name = name;
             node.group = group;
             node.protocol = protocol;
             let server_changed = node.server != server;
-            if server_changed {
+            if server_changed || name_changed {
                 node.region = None;
             }
             node.server = server.clone();
@@ -1177,8 +1197,13 @@ fn main() -> Result<(), slint::PlatformError> {
             s.list_generation = s.list_generation.wrapping_add(1);
             let gen = s.list_generation;
             let _ = save_nodes(&s.data_dir, &s.nodes);
-            if server_changed {
-                spawn_region_lookups(vec![(idx_usize, server)], gen, &ip_tx);
+            if server_changed || name_changed {
+                spawn_region_lookups(
+                    vec![(idx_usize, edited_name.clone(), server)],
+                    gen,
+                    s.data_dir.clone(),
+                    &ip_tx,
+                );
             }
             append_log(Some(&ui), &mut s, format!("已保存节点编辑：{edited_name}"));
             refresh_node_list(&ui, &s);
@@ -1342,39 +1367,19 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
 
-                // Drain completed proxy node IP region checks
+                // Drain completed local region detections
                 {
                     let mut s = state.borrow_mut();
                     let ui_opt = ui_weak.upgrade();
                     let mut region_updated = false;
-                    while let Ok((gen, idx, res)) = ip_rx.try_recv() {
+                    while let Ok((gen, idx, label)) = ip_rx.try_recv() {
                         if gen != s.list_generation {
                             continue;
                         }
-                        match res {
-                            Ok(info) => {
-                                let label = info.region_short();
-                                let mut log_msg = None;
-                                if let Some(node) = s.nodes.get_mut(idx) {
-                                    node.region = Some(label.clone());
-                                    log_msg = Some(format!(
-                                        "节点地区 {}（{}）：{}（{label}）",
-                                        node.name, node.server, info.ip
-                                    ));
-                                    region_updated = true;
-                                }
-                                if let Some(msg) = log_msg {
-                                    append_log(ui_opt.as_ref(), &mut s, &msg);
-                                }
-                            }
-                            Err(err) => {
-                                let node_name =
-                                    s.nodes.get(idx).map(|n| n.name.clone()).unwrap_or_default();
-                                append_log(
-                                    ui_opt.as_ref(),
-                                    &mut s,
-                                    format!("节点地区 {node_name}：{err}"),
-                                );
+                        if let (Some(label), Some(node)) = (label, s.nodes.get_mut(idx)) {
+                            if node.region.as_deref() != Some(label.as_str()) {
+                                node.region = Some(label);
+                                region_updated = true;
                             }
                         }
                     }
@@ -1382,7 +1387,6 @@ fn main() -> Result<(), slint::PlatformError> {
                         let _ = save_nodes(&s.data_dir, &s.nodes);
                         if let Some(ui) = ui_opt.as_ref() {
                             refresh_node_list(ui, &s);
-                            ui.set_status("节点 IP 地区检测完成".into());
                         }
                     }
                 }
@@ -1479,7 +1483,11 @@ fn main() -> Result<(), slint::PlatformError> {
                                     latency_from_node(&node)
                                 };
                                 if node.region.is_none() {
-                                    new_targets.push((insert_at + offset, node.server.clone()));
+                                    new_targets.push((
+                                        insert_at + offset,
+                                        node.name.clone(),
+                                        node.server.clone(),
+                                    ));
                                 }
                                 new_latencies.push(lat);
                                 new_nodes.push(node);
@@ -1502,7 +1510,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             let _ = save_nodes(&s.data_dir, &s.nodes);
                             let _ = save_subscriptions(&s.data_dir, &s.subscriptions);
                             let _ = save_settings(&s.data_dir, &s.settings);
-                            spawn_region_lookups(new_targets, gen, &ip_tx);
+                            spawn_region_lookups(new_targets, gen, s.data_dir.clone(), &ip_tx);
                             if let Some(ui) = ui_weak.upgrade() {
                                 if clear_input {
                                     ui.set_subscription_url("".into());

@@ -43,3 +43,6 @@ cargo run -p tinyproxy-gui     # 启动界面
 ## License
 
 MIT
+
+IP geolocation data by [DB-IP](https://db-ip.com) (CC BY 4.0); the
+offline country database is downloaded at runtime, not bundled.

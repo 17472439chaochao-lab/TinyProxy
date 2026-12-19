@@ -16,3 +16,7 @@ assets/*.png
 assets/*.ico
 assets/*.icns
 assets/*.rgba
+
+# offline GeoIP database, downloaded at runtime
+geoip/
+*.mmdb
