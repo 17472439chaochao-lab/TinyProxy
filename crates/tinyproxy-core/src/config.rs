@@ -392,15 +392,15 @@ mod tests {
 
     #[test]
     fn settings_round_trip_and_compat_defaults() {
-        let dir = std::env::temp_dir().join(format!(
-            "tinyproxy-settings-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tinyproxy-settings-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
-        let mut settings = Settings::default();
-        settings.mixed_port = 10808;
-        settings.minimize_to_tray = false;
+        let mut settings = Settings {
+            mixed_port: 10808,
+            minimize_to_tray: false,
+            ..Settings::default()
+        };
         settings.set_tun_enabled(true);
         save_settings(&dir, &settings).unwrap();
 

@@ -52,9 +52,20 @@ impl Node {
         }
     }
 
+    /// Stable identity used to restore selection / caches across list edits.
+    pub fn identity(&self) -> (String, String, String, u16) {
+        (
+            self.group.clone(),
+            self.name.clone(),
+            self.server.clone(),
+            self.port,
+        )
+    }
+
     /// Synchronize `server`, `port`, and `protocol` fields into `outbound`.
     pub fn sync_fields_to_outbound(&mut self) {
         if let Some(obj) = self.outbound.as_object_mut() {
+            obj.insert("type".to_string(), Value::String(self.protocol.clone()));
             obj.insert("server".to_string(), Value::String(self.server.clone()));
             obj.insert("server_port".to_string(), Value::Number(self.port.into()));
         }

@@ -36,6 +36,8 @@ enum LatencyState {
     Testing,
     Ok(u64),
     Timeout,
+    /// UDP protocol (Hysteria2/TUIC): TCP connect test is meaningless.
+    Udp,
 }
 
 impl LatencyState {
@@ -47,6 +49,7 @@ impl LatencyState {
             LatencyState::Ok(ms) if ms <= 400 => (format!("{ms} ms"), 3),
             LatencyState::Ok(ms) => (format!("{ms} ms"), 4),
             LatencyState::Timeout => ("超时".to_string(), 4),
+            LatencyState::Udp => ("UDP".to_string(), 0),
         }
     }
 }
@@ -66,20 +69,43 @@ struct AppState {
     logs: VecDeque<String>,
     download_cancel: Option<Arc<AtomicBool>>,
     start_after_download: bool,
+    search_query: String,
+    sort_by_latency: bool,
+}
+
+fn local_utc_offset_secs() -> i64 {
+    use std::sync::OnceLock;
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        // Zero-dependency local offset: ask the OS once and cache it.
+        #[cfg(windows)]
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Date -Format zzz"])
+            .output();
+        #[cfg(not(windows))]
+        let out = std::process::Command::new("date").arg("+%z").output();
+        let Ok(out) = out else { return 0 };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let text = text.trim().replace(':', "");
+        // Formats: +0800 / -0530
+        if text.len() == 5 {
+            let sign: i64 = if text.starts_with('-') { -1 } else { 1 };
+            let hours: i64 = text[1..3].parse().unwrap_or(0);
+            let mins: i64 = text[3..5].parse().unwrap_or(0);
+            return sign * (hours * 3600 + mins * 60);
+        }
+        0
+    })
 }
 
 fn format_log_timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // Use local offset +8h? Better keep UTC-independent HH:MM:SS from libc/local
-    // or simple unix day modulo so we stay zero-dependency.
-    let s = secs % 86400;
-    let h = s / 3600;
-    let m = (s % 3600) / 60;
-    let sec = s % 60;
-    format!("{h:02}:{m:02}:{sec:02}")
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + local_utc_offset_secs();
+    let s = secs.rem_euclid(86400);
+    format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
 fn append_log(ui: Option<&MainWindow>, state: &mut AppState, msg: impl AsRef<str>) {
@@ -108,8 +134,14 @@ fn format_logs(logs: &VecDeque<String>) -> String {
     logs.iter().rev().cloned().collect::<Vec<_>>().join("\n")
 }
 
+fn is_udp_protocol(protocol: &str) -> bool {
+    matches!(protocol, "hysteria2" | "tuic")
+}
+
 fn latency_from_node(node: &Node) -> LatencyState {
-    if let Some(ms) = node.last_latency_ms {
+    if is_udp_protocol(&node.protocol) {
+        LatencyState::Udp
+    } else if let Some(ms) = node.last_latency_ms {
         LatencyState::Ok(ms)
     } else if node.last_latency_failed {
         LatencyState::Timeout
@@ -131,11 +163,73 @@ enum FetchResult {
 }
 
 fn data_dir() -> PathBuf {
-    let dir = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join(".tinyproxy");
+    // Platform config directory; the old cwd-relative ".tinyproxy" made
+    // settings vanish when launched from Finder / Start menu.
+    let base: Option<PathBuf> = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/TinyProxy"))
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("TinyProxy"))
+    } else if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
+        Some(PathBuf::from(x).join("TinyProxy"))
+    } else {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/TinyProxy"))
+    };
+    let dir = base.unwrap_or_else(|| PathBuf::from(".tinyproxy"));
     let _ = std::fs::create_dir_all(&dir);
+    // One-time migration from the legacy cwd-relative directory.
+    if !dir.join("settings.json").exists() {
+        let legacy = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(".tinyproxy");
+        if legacy != dir && legacy.join("settings.json").exists() {
+            for name in [
+                "settings.json",
+                "nodes.json",
+                "subscriptions.json",
+                "tinyproxy.log",
+            ] {
+                let _ = std::fs::copy(legacy.join(name), dir.join(name));
+            }
+            let legacy_core = legacy.join("core");
+            if legacy_core.is_dir() {
+                let _ = std::fs::create_dir_all(dir.join("core"));
+                if let Ok(entries) = std::fs::read_dir(&legacy_core) {
+                    for entry in entries.flatten() {
+                        let _ =
+                            std::fs::copy(entry.path(), dir.join("core").join(entry.file_name()));
+                    }
+                }
+            }
+        }
+    }
     dir
+}
+
+type NodeIdentity = (String, String, String, u16);
+
+fn selected_identity(state: &AppState) -> Option<NodeIdentity> {
+    state
+        .nodes
+        .get(state.settings.selected)
+        .map(|n| n.identity())
+}
+
+/// Restore `settings.selected` to the node with the given identity after a
+/// list edit; falls back to clamping. Returns the UI selected index.
+fn restore_selected(state: &mut AppState, identity: Option<NodeIdentity>) -> i32 {
+    if state.nodes.is_empty() {
+        state.settings.selected = 0;
+        return -1;
+    }
+    if let Some(id) = identity {
+        if let Some(pos) = state.nodes.iter().position(|n| n.identity() == id) {
+            state.settings.selected = pos;
+            return pos as i32;
+        }
+    }
+    state.settings.selected = state.settings.selected.min(state.nodes.len() - 1);
+    state.settings.selected as i32
 }
 
 fn is_subscription_group(state: &AppState, group: &str) -> bool {
@@ -163,7 +257,11 @@ fn remove_group_nodes(state: &mut AppState, group: &str) {
 
 fn refresh_node_list(ui: &MainWindow, state: &AppState) {
     let mut group_order: Vec<(String, bool)> = Vec::new();
-    let local_count = state.nodes.iter().filter(|n| n.group == LOCAL_GROUP).count();
+    let local_count = state
+        .nodes
+        .iter()
+        .filter(|n| n.group == LOCAL_GROUP)
+        .count();
     if local_count > 0 || state.subscriptions.is_empty() {
         group_order.push((LOCAL_GROUP.to_string(), false));
     }
@@ -196,11 +294,29 @@ fn refresh_node_list(ui: &MainWindow, state: &AppState) {
     ui.set_active_group(SharedString::from(state.active_group.as_str()));
     ui.set_active_group_is_subscription(is_subscription_group(state, &state.active_group));
 
-    let rows: Vec<NodeRow> = state
+    let query = state.search_query.trim().to_lowercase();
+    let mut visible: Vec<(usize, &Node)> = state
         .nodes
         .iter()
         .enumerate()
         .filter(|(_, n)| state.active_group == ALL_GROUP || n.group == state.active_group)
+        .filter(|(_, n)| {
+            query.is_empty()
+                || n.name.to_lowercase().contains(&query)
+                || n.server.to_lowercase().contains(&query)
+                || n.region.as_deref().unwrap_or("").contains(&query)
+        })
+        .collect();
+    if state.sort_by_latency {
+        let rank = |i: usize| match state.latencies.get(i).copied() {
+            Some(LatencyState::Ok(ms)) => (0, ms),
+            Some(LatencyState::Testing) => (1, 0),
+            _ => (2, u64::MAX),
+        };
+        visible.sort_by_key(|(i, _)| rank(*i));
+    }
+    let rows: Vec<NodeRow> = visible
+        .into_iter()
         .map(|(i, n)| {
             let (latency, latency_level) = state
                 .latencies
@@ -225,6 +341,101 @@ fn refresh_node_list(ui: &MainWindow, state: &AppState) {
 fn sync_proxy_toggles(ui: &MainWindow, settings: &Settings) {
     ui.set_system_proxy(settings.system_proxy);
     ui.set_tun_mode(settings.tun_enabled);
+    ui.set_mode_index(settings.mode.as_index());
+}
+
+/// Stop the core and clear the system proxy. Returns nothing; UI state is
+/// updated by the caller where needed.
+fn stop_core(ui: &MainWindow, state: &mut AppState) {
+    state.core.stop();
+    state.settings.was_running = false;
+    let _ = save_settings(&state.data_dir, &state.settings);
+    let service = state.settings.network_service.clone();
+    let _ = set_system_proxy(false, state.settings.mixed_port, &service);
+    ui.set_running(false);
+}
+
+enum StartOutcome {
+    Started,
+    NeedDownload,
+    Failed(String),
+}
+
+/// (Re)start the core with current settings/nodes and apply the system
+/// proxy only after the core is verified alive.
+fn start_core(
+    ui: &MainWindow,
+    state: &mut AppState,
+    core_log_tx: &std::sync::mpsc::Sender<String>,
+) -> StartOutcome {
+    if state.nodes.is_empty() {
+        return StartOutcome::Failed("还没有节点，先导入订阅".to_string());
+    }
+    state.settings.normalize();
+    sync_proxy_toggles(ui, &state.settings);
+    let config = generate_config(&state.nodes, &state.settings);
+    let config_path = state.data_dir.join("config.json");
+    if let Err(e) = std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&config).unwrap_or_default(),
+    ) {
+        return StartOutcome::Failed(format!("写入配置失败：{e}"));
+    }
+    let Some(binary) = find_core_binary(&state.data_dir) else {
+        return StartOutcome::NeedDownload;
+    };
+    let work_dir = state.data_dir.clone();
+    let privileged = state.settings.tun_enabled;
+    if privileged {
+        append_log(
+            Some(ui),
+            state,
+            "TUN 模式需要管理员权限，正在请求系统授权...",
+        );
+    }
+    match state.core.start_with_mode(
+        &binary,
+        &config_path,
+        &work_dir,
+        privileged,
+        core_log_tx.clone(),
+    ) {
+        Ok(()) => {
+            let service = state.settings.network_service.clone();
+            if state.settings.system_proxy {
+                if let Err(e) = set_system_proxy(true, state.settings.mixed_port, &service) {
+                    ui.set_running(true);
+                    state.settings.was_running = true;
+                    let _ = save_settings(&state.data_dir, &state.settings);
+                    return StartOutcome::Failed(format!("内核已启动，系统代理设置失败：{e}"));
+                }
+            } else {
+                let _ = set_system_proxy(false, state.settings.mixed_port, &service);
+            }
+            ui.set_running(true);
+            state.settings.was_running = true;
+            let _ = save_settings(&state.data_dir, &state.settings);
+            let mode_label = if state.settings.tun_enabled {
+                "TUN 模式"
+            } else if state.settings.system_proxy {
+                "系统代理"
+            } else {
+                "仅本地监听"
+            };
+            let node_idx = state.settings.selected.min(state.nodes.len() - 1);
+            let msg = format!(
+                "运行中（{mode_label}）：{}（127.0.0.1:{}）",
+                state.nodes[node_idx].name, state.settings.mixed_port
+            );
+            append_log(Some(ui), state, &msg);
+            ui.set_status(msg.into());
+            StartOutcome::Started
+        }
+        Err(e) => {
+            ui.set_running(false);
+            StartOutcome::Failed(format!("内核启动失败：{e}"))
+        }
+    }
 }
 
 fn spawn_region_lookups(
@@ -232,13 +443,30 @@ fn spawn_region_lookups(
     generation: u64,
     tx: &std::sync::mpsc::Sender<(u64, usize, Result<IpRegionInfo, String>)>,
 ) {
-    for (idx, server) in targets {
-        let tx_bg = tx.clone();
-        std::thread::spawn(move || {
-            let res = lookup_host_region(&server);
-            let _ = tx_bg.send((generation, idx, res));
-        });
+    if targets.is_empty() {
+        return;
     }
+    // Single sequential queue with spacing: ip-api free tier is rate
+    // limited, and one thread per node got throttled immediately.
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let mut cache: std::collections::HashMap<String, Result<IpRegionInfo, String>> =
+            std::collections::HashMap::new();
+        for (idx, server) in targets {
+            let res = match cache.get(&server) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let res = lookup_host_region(&server);
+                    cache.insert(server.clone(), res.clone());
+                    std::thread::sleep(Duration::from_millis(300));
+                    res
+                }
+            };
+            if tx.send((generation, idx, res)).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -261,9 +489,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let initial_nodes = load_nodes(&dir);
     let has_nodes = !initial_nodes.is_empty();
     let initial_subscriptions = load_subscriptions(&dir);
-    if initial_nodes.is_empty() {
-        initial_settings.selected = 0;
-    } else if initial_settings.selected >= initial_nodes.len() {
+    if initial_settings.selected >= initial_nodes.len() {
         initial_settings.selected = 0;
     }
     let initial_selected = if initial_nodes.is_empty() {
@@ -295,13 +521,11 @@ fn main() -> Result<(), slint::PlatformError> {
         logs: VecDeque::new(),
         download_cancel: None,
         start_after_download: false,
+        search_query: String::new(),
+        sort_by_latency: false,
     }));
 
-    append_log(
-        Some(&ui),
-        &mut state.borrow_mut(),
-        "TinyProxy 已启动",
-    );
+    append_log(Some(&ui), &mut state.borrow_mut(), "TinyProxy 已启动");
     refresh_node_list(&ui, &state.borrow());
 
     // Auto-detect region for any persisted nodes missing a cached region.
@@ -322,7 +546,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.window().on_close_requested(move || {
             let mut s = state.borrow_mut();
-            if s.settings.minimize_to_tray {
+            if s.settings.minimize_to_tray && !cfg!(target_os = "linux") {
                 CloseRequestResponse::HideWindow
             } else {
                 s.core.stop();
@@ -381,18 +605,29 @@ fn main() -> Result<(), slint::PlatformError> {
                 return;
             }
             let report = parse_subscription(&input);
-            let added = report.nodes.len();
             let mut s = state.borrow_mut();
             let was_empty = s.nodes.is_empty();
             let start_idx = s.nodes.len();
-            let mut new_targets = Vec::with_capacity(added);
-            for (offset, mut node) in report.nodes.into_iter().enumerate() {
+            let mut new_targets = Vec::new();
+            let mut added = 0usize;
+            let mut duplicates = 0usize;
+            for mut node in report.nodes.into_iter() {
                 node.group = LOCAL_GROUP.to_string();
-                new_targets.push((start_idx + offset, node.server.clone()));
+                let dup = s.nodes.iter().any(|n| {
+                    n.group == node.group
+                        && n.server == node.server
+                        && n.port == node.port
+                        && n.protocol == node.protocol
+                });
+                if dup {
+                    duplicates += 1;
+                    continue;
+                }
+                new_targets.push((start_idx + added, node.server.clone()));
+                s.latencies.push(latency_from_node(&node));
                 s.nodes.push(node);
+                added += 1;
             }
-            s.latencies
-                .extend(std::iter::repeat_n(LatencyState::Untested, added));
             if was_empty {
                 s.settings.selected = 0;
                 ui.set_selected_node(if s.nodes.is_empty() { -1 } else { 0 });
@@ -409,8 +644,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 spawn_region_lookups(new_targets, gen, &ip_tx);
             }
             let status_msg = format!(
-                "已导入 {added} 个节点至「{LOCAL_GROUP}」（共 {} 个）{}",
+                "已导入 {added} 个节点至「{LOCAL_GROUP}」（共 {} 个）{}{}",
                 s.nodes.len(),
+                if duplicates > 0 {
+                    format!("，忽略 {duplicates} 个重复节点")
+                } else {
+                    String::new()
+                },
                 if report.skipped.is_empty() {
                     String::new()
                 } else {
@@ -465,16 +705,12 @@ fn main() -> Result<(), slint::PlatformError> {
             if group == ALL_GROUP || group == LOCAL_GROUP {
                 return;
             }
+            let identity = selected_identity(&s);
             remove_group_nodes(&mut s, &group);
             s.subscriptions.retain(|sub| sub.name != group);
             s.active_group = ALL_GROUP.to_string();
-            if s.nodes.is_empty() {
-                s.settings.selected = 0;
-                ui.set_selected_node(-1);
-            } else {
-                s.settings.selected = s.settings.selected.min(s.nodes.len() - 1);
-                ui.set_selected_node(s.settings.selected as i32);
-            }
+            let sel = restore_selected(&mut s, identity);
+            ui.set_selected_node(sel);
             s.list_generation = s.list_generation.wrapping_add(1);
             let _ = save_nodes(&s.data_dir, &s.nodes);
             let _ = save_subscriptions(&s.data_dir, &s.subscriptions);
@@ -484,24 +720,86 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Select node
+    // Select node (restart core when running so the new node takes effect)
     {
         let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let core_log_tx = core_log_tx.clone();
         ui.on_select_node(move |index| {
-            if index >= 0 {
-                let mut s = state.borrow_mut();
-                if (index as usize) < s.nodes.len() {
-                    s.settings.selected = index as usize;
-                    let _ = save_settings(&s.data_dir, &s.settings);
+            if index < 0 {
+                return;
+            }
+            let ui = ui_weak.unwrap();
+            let mut s = state.borrow_mut();
+            if (index as usize) >= s.nodes.len() {
+                return;
+            }
+            let changed = s.settings.selected != index as usize;
+            s.settings.selected = index as usize;
+            let _ = save_settings(&s.data_dir, &s.settings);
+            if changed && s.core.is_running() {
+                match start_core(&ui, &mut s, &core_log_tx) {
+                    StartOutcome::Started => {}
+                    StartOutcome::NeedDownload => {
+                        ui.set_status("未找到 sing-box 内核".into());
+                    }
+                    StartOutcome::Failed(msg) => {
+                        append_log(Some(&ui), &mut s, &msg);
+                        ui.set_status(msg.into());
+                    }
                 }
             }
         });
     }
 
-    // Mutually exclusive system proxy / TUN toggles
+    // Search / sort (display only; selected identity is index-based in state)
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
+        ui.on_search_changed(move |query| {
+            let ui = ui_weak.unwrap();
+            let mut s = state.borrow_mut();
+            s.search_query = query.to_string();
+            refresh_node_list(&ui, &s);
+        });
+    }
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_sort_latency(move |enabled| {
+            let ui = ui_weak.unwrap();
+            let mut s = state.borrow_mut();
+            s.sort_by_latency = enabled;
+            refresh_node_list(&ui, &s);
+        });
+    }
+
+    // Split mode segmented control
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let core_log_tx = core_log_tx.clone();
+        ui.on_set_mode(move |index| {
+            let ui = ui_weak.unwrap();
+            let mut s = state.borrow_mut();
+            s.settings.mode = Mode::from_index(index);
+            sync_proxy_toggles(&ui, &s.settings);
+            let _ = save_settings(&s.data_dir, &s.settings);
+            if s.core.is_running() {
+                if let StartOutcome::Failed(msg) = start_core(&ui, &mut s, &core_log_tx) {
+                    append_log(Some(&ui), &mut s, &msg);
+                    ui.set_status(msg.into());
+                }
+            }
+        });
+    }
+
+    // Mutually exclusive system proxy / TUN toggles; switching while
+    // running restarts the core so config and system proxy stay consistent.
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let core_log_tx = core_log_tx.clone();
         ui.on_toggle_system_proxy(move |enabled| {
             let ui = ui_weak.unwrap();
             let mut s = state.borrow_mut();
@@ -509,17 +807,10 @@ fn main() -> Result<(), slint::PlatformError> {
             sync_proxy_toggles(&ui, &s.settings);
             let _ = save_settings(&s.data_dir, &s.settings);
             if s.core.is_running() {
-                let service = s.settings.network_service.clone();
-                let port = s.settings.mixed_port;
-                let _ = set_system_proxy(enabled, port, &service);
-                ui.set_status(
-                    if enabled {
-                        "已切换为系统代理（TUN 已关闭）"
-                    } else {
-                        "已关闭系统代理"
-                    }
-                    .into(),
-                );
+                if let StartOutcome::Failed(msg) = start_core(&ui, &mut s, &core_log_tx) {
+                    append_log(Some(&ui), &mut s, &msg);
+                    ui.set_status(msg.into());
+                }
             }
         });
     }
@@ -527,6 +818,7 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
+        let core_log_tx = core_log_tx.clone();
         ui.on_toggle_tun_mode(move |enabled| {
             let ui = ui_weak.unwrap();
             let mut s = state.borrow_mut();
@@ -534,13 +826,9 @@ fn main() -> Result<(), slint::PlatformError> {
             sync_proxy_toggles(&ui, &s.settings);
             let _ = save_settings(&s.data_dir, &s.settings);
             if s.core.is_running() {
-                if enabled {
-                    let service = s.settings.network_service.clone();
-                    let port = s.settings.mixed_port;
-                    let _ = set_system_proxy(false, port, &service);
-                    ui.set_status("已选择 TUN 模式（系统代理已关闭，重启核心后生效）".into());
-                } else {
-                    ui.set_status("已关闭 TUN 模式（重启核心后生效）".into());
+                if let StartOutcome::Failed(msg) = start_core(&ui, &mut s, &core_log_tx) {
+                    append_log(Some(&ui), &mut s, &msg);
+                    ui.set_status(msg.into());
                 }
             }
         });
@@ -556,6 +844,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut s = state.borrow_mut();
                 let mut targets = Vec::new();
                 for idx in indices {
+                    if let Some(node) = s.nodes.get(idx) {
+                        if is_udp_protocol(&node.protocol) {
+                            if let Some(slot) = s.latencies.get_mut(idx) {
+                                *slot = LatencyState::Udp;
+                            }
+                            continue;
+                        }
+                    }
                     if let Some((server, port)) =
                         s.nodes.get(idx).map(|n| (n.server.clone(), n.port))
                     {
@@ -753,6 +1049,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
 
             let mut s = state.borrow_mut();
+            let old_ports_mode = (s.settings.mixed_port, s.settings.api_port, s.settings.mode);
             s.settings.minimize_to_tray = ui.get_draft_minimize_to_tray();
             s.settings.auto_start_proxy = ui.get_draft_auto_start_proxy();
             s.settings.mixed_port = mixed_port;
@@ -767,7 +1064,17 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             ui.set_settings_error("".into());
             ui.set_show_settings(false);
-            ui.set_status("设置已保存".into());
+            sync_proxy_toggles(&ui, &s.settings);
+            let needs_restart = s.core.is_running()
+                && old_ports_mode != (s.settings.mixed_port, s.settings.api_port, s.settings.mode);
+            ui.set_status(
+                if needs_restart {
+                    "设置已保存，端口/分流模式将在重启代理后生效"
+                } else {
+                    "设置已保存"
+                }
+                .into(),
+            );
         });
     }
 
@@ -895,17 +1202,13 @@ fn main() -> Result<(), slint::PlatformError> {
             if idx_usize >= s.nodes.len() {
                 return;
             }
+            let identity = selected_identity(&s);
             s.nodes.remove(idx_usize);
             if idx_usize < s.latencies.len() {
                 s.latencies.remove(idx_usize);
             }
-            if s.nodes.is_empty() {
-                s.settings.selected = 0;
-                ui.set_selected_node(-1);
-            } else {
-                s.settings.selected = s.settings.selected.min(s.nodes.len() - 1);
-                ui.set_selected_node(s.settings.selected as i32);
-            }
+            let sel = restore_selected(&mut s, identity);
+            ui.set_selected_node(sel);
             s.list_generation = s.list_generation.wrapping_add(1);
             let _ = save_nodes(&s.data_dir, &s.nodes);
             let _ = save_settings(&s.data_dir, &s.settings);
@@ -927,98 +1230,23 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut need_download = false;
             {
                 let mut s = state.borrow_mut();
-                let service = s.settings.network_service.clone();
                 if !start {
-                    s.core.stop();
-                    s.settings.was_running = false;
-                    let _ = save_settings(&s.data_dir, &s.settings);
-                    let _ = set_system_proxy(false, s.settings.mixed_port, &service);
-                    ui.set_running(false);
+                    stop_core(&ui, &mut s);
                     append_log(Some(&ui), &mut s, "代理已停止");
                     ui.set_status("已停止".into());
                     return;
                 }
-                if s.nodes.is_empty() {
-                    ui.set_status("还没有节点，先导入订阅".into());
-                    return;
-                }
-                s.settings.normalize();
-                sync_proxy_toggles(&ui, &s.settings);
-                let config = generate_config(&s.nodes, &s.settings);
-                let config_path = s.data_dir.join("config.json");
-                if let Err(e) = std::fs::write(
-                    &config_path,
-                    serde_json::to_string_pretty(&config).unwrap_or_default(),
-                ) {
-                    let msg = format!("写入配置失败：{e}");
-                    append_log(Some(&ui), &mut s, &msg);
-                    ui.set_status(msg.into());
-                    return;
-                }
-                let binary = match find_core_binary(&s.data_dir) {
-                    Some(b) => Some(b),
-                    None => {
+                match start_core(&ui, &mut s, &core_log_tx) {
+                    StartOutcome::Started => {}
+                    StartOutcome::NeedDownload => {
                         need_download = true;
                         let msg = "未找到 sing-box 内核，正在自动下载...";
                         append_log(Some(&ui), &mut s, msg);
                         ui.set_status(msg.into());
-                        None
                     }
-                };
-                if let Some(binary) = binary {
-                    let work_dir = s.data_dir.clone();
-                    let privileged = s.settings.tun_enabled;
-                    if privileged {
-                        append_log(
-                            Some(&ui),
-                            &mut s,
-                            "TUN 模式需要管理员权限，正在请求系统授权...",
-                        );
-                    }
-                    match s.core.start_with_mode(
-                        &binary,
-                        &config_path,
-                        &work_dir,
-                        privileged,
-                        core_log_tx.clone(),
-                    ) {
-                        Ok(()) => {
-                            if s.settings.system_proxy {
-                                if let Err(e) =
-                                    set_system_proxy(true, s.settings.mixed_port, &service)
-                                {
-                                    let msg = format!("内核已启动，系统代理设置失败：{e}");
-                                    append_log(Some(&ui), &mut s, &msg);
-                                    ui.set_status(msg.into());
-                                    ui.set_running(true);
-                                    return;
-                                }
-                            } else {
-                                let _ = set_system_proxy(false, s.settings.mixed_port, &service);
-                            }
-                            ui.set_running(true);
-                            s.settings.was_running = true;
-                            let _ = save_settings(&s.data_dir, &s.settings);
-                            let mode_label = if s.settings.tun_enabled {
-                                "TUN 模式"
-                            } else if s.settings.system_proxy {
-                                "系统代理"
-                            } else {
-                                "仅本地监听"
-                            };
-                            let node_idx = s.settings.selected.min(s.nodes.len() - 1);
-                            let msg = format!(
-                                "运行中（{mode_label}）：{}（127.0.0.1:{}）",
-                                s.nodes[node_idx].name, s.settings.mixed_port
-                            );
-                            append_log(Some(&ui), &mut s, &msg);
-                            ui.set_status(msg.into());
-                        }
-                        Err(e) => {
-                            let msg = format!("内核启动失败：{e}");
-                            append_log(Some(&ui), &mut s, &msg);
-                            ui.set_status(msg.into());
-                        }
+                    StartOutcome::Failed(msg) => {
+                        append_log(Some(&ui), &mut s, &msg);
+                        ui.set_status(msg.into());
                     }
                 }
             }
@@ -1140,11 +1368,8 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             }
                             Err(err) => {
-                                let node_name = s
-                                    .nodes
-                                    .get(idx)
-                                    .map(|n| n.name.clone())
-                                    .unwrap_or_default();
+                                let node_name =
+                                    s.nodes.get(idx).map(|n| n.name.clone()).unwrap_or_default();
                                 append_log(
                                     ui_opt.as_ref(),
                                     &mut s,
@@ -1181,15 +1406,43 @@ fn main() -> Result<(), slint::PlatformError> {
                             nodes,
                             skipped,
                         } => {
+                            let identity = selected_identity(&s);
                             let existing_name = s
                                 .subscriptions
                                 .iter()
                                 .find(|sub| sub.url == url)
                                 .map(|sub| sub.name.clone());
+                            // Preserve latency/region caches and the group's
+                            // position in the list across a refresh.
+                            let mut insert_at = s.nodes.len();
+                            let mut cache: std::collections::HashMap<
+                                NodeIdentity,
+                                (LatencyState, Option<String>, Option<u64>, bool),
+                            > = std::collections::HashMap::new();
                             let group_name = match existing_name {
                                 Some(name) => {
-                                    // Replace existing nodes for this subscription group.
+                                    if let Some(pos) = s.nodes.iter().position(|n| n.group == name)
+                                    {
+                                        insert_at = pos;
+                                    }
+                                    for (i, node) in s.nodes.iter().enumerate() {
+                                        if node.group == name {
+                                            cache.insert(
+                                                node.identity(),
+                                                (
+                                                    s.latencies
+                                                        .get(i)
+                                                        .copied()
+                                                        .unwrap_or(LatencyState::Untested),
+                                                    node.region.clone(),
+                                                    node.last_latency_ms,
+                                                    node.last_latency_failed,
+                                                ),
+                                            );
+                                        }
+                                    }
                                     remove_group_nodes(&mut s, &name);
+                                    insert_at = insert_at.min(s.nodes.len());
                                     name
                                 }
                                 None => {
@@ -1210,20 +1463,39 @@ fn main() -> Result<(), slint::PlatformError> {
                             };
                             let added = nodes.len();
                             let was_empty = s.nodes.is_empty();
-                            let start_idx = s.nodes.len();
-                            let mut new_targets = Vec::with_capacity(added);
+                            let mut new_nodes: Vec<Node> = Vec::with_capacity(added);
+                            let mut new_latencies: Vec<LatencyState> = Vec::with_capacity(added);
+                            let mut new_targets = Vec::new();
                             for (offset, mut node) in nodes.into_iter().enumerate() {
                                 node.group = group_name.clone();
-                                new_targets.push((start_idx + offset, node.server.clone()));
-                                s.nodes.push(node);
+                                let lat = if let Some((lat, region, ms, failed)) =
+                                    cache.get(&node.identity())
+                                {
+                                    node.region = region.clone();
+                                    node.last_latency_ms = *ms;
+                                    node.last_latency_failed = *failed;
+                                    *lat
+                                } else {
+                                    latency_from_node(&node)
+                                };
+                                if node.region.is_none() {
+                                    new_targets.push((insert_at + offset, node.server.clone()));
+                                }
+                                new_latencies.push(lat);
+                                new_nodes.push(node);
                             }
-                            s.latencies
-                                .extend(std::iter::repeat_n(LatencyState::Untested, added));
+                            let tail_nodes: Vec<Node> = s.nodes.drain(insert_at..).collect();
+                            let tail_lat: Vec<LatencyState> =
+                                s.latencies.drain(insert_at..).collect();
+                            s.nodes.extend(new_nodes);
+                            s.nodes.extend(tail_nodes);
+                            s.latencies.extend(new_latencies);
+                            s.latencies.extend(tail_lat);
                             s.active_group = group_name.clone();
                             if was_empty {
                                 s.settings.selected = 0;
                             } else {
-                                s.settings.selected = s.settings.selected.min(s.nodes.len() - 1);
+                                restore_selected(&mut s, identity);
                             }
                             s.list_generation = s.list_generation.wrapping_add(1);
                             let gen = s.list_generation;
@@ -1314,6 +1586,8 @@ fn main() -> Result<(), slint::PlatformError> {
                             let service = s.settings.network_service.clone();
                             let port = s.settings.mixed_port;
                             let _ = set_system_proxy(false, port, &service);
+                            s.settings.was_running = false;
+                            let _ = save_settings(&s.data_dir, &s.settings);
                             ui.set_running(false);
                             let msg = "内核已退出，请打开运行日志查看原因";
                             append_log(Some(&ui), &mut s, msg);

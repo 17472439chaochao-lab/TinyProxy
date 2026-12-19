@@ -1,111 +1,114 @@
 import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, TextEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
 
-component IconButton inherits Rectangle {
-    in property <string> icon-path;
-    in property <string> tooltip: "";
+// Brand palette from the hummingbird icon: cyan -> emerald.
+global Theme {
+    out property <color> accent: #0891b2;
+    out property <color> accent-2: #10b981;
+    out property <color> danger: #dc2626;
+}
+
+component SmallButton inherits Rectangle {
+    in property <string> label;
     in property <bool> primary: false;
     in property <bool> danger: false;
-    in property <bool> compact: false;
-    in property <bool> filled-icon: false;
     callback clicked();
-    callback hover-changed(bool, string, length, length, length, length);
-
-    width: root.compact ? 25px : 30px;
-    height: root.compact ? 24px : 28px;
-    border-radius: root.compact ? 6px : 7px;
+    height: 30px;
+    border-radius: 8px;
     background: root.primary
-        ? (touch.pressed ? #0b5a54 : touch.has-hover ? #0d6962 : #0f766e)
+        ? (touch.pressed ? #0e7490 : touch.has-hover ? #06a5c4 : Theme.accent)
         : root.danger
-            ? (touch.pressed ? #dc262628 : touch.has-hover ? #dc262618 : transparent)
-            : (touch.pressed ? #88888826 : touch.has-hover ? #88888816 : #88888808);
+            ? (touch.has-hover ? #dc26261a : transparent)
+            : (touch.pressed ? #8888882a : touch.has-hover ? #88888818 : #8888880d);
     border-width: root.primary ? 0px : 1px;
-    border-color: root.danger
-        ? (touch.has-hover ? #dc262655 : #88888822)
-        : #88888828;
-
-    Path {
-        width: root.compact ? 12px : 13px;
-        height: root.compact ? 12px : 13px;
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        commands: root.icon-path;
-        fill: root.filled-icon
-            ? (root.primary ? white : root.danger ? #dc2626 : Palette.foreground)
-            : transparent;
-        stroke: root.filled-icon
-            ? transparent
-            : (root.primary ? white : root.danger ? #dc2626 : Palette.foreground);
-        stroke-width: root.filled-icon ? 0px : 1.65px;
-        stroke-line-cap: round;
-        stroke-line-join: round;
+    border-color: root.danger ? #dc262655 : #88888830;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.label;
+            font-size: 12.5px;
+            font-weight: root.primary ? 600 : 500;
+            color: root.primary ? white : root.danger ? Theme.danger : Palette.foreground;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
     }
-
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
-        changed has-hover => {
-            root.hover-changed(
-                self.has-hover,
-                root.tooltip,
-                root.absolute-position.x,
-                root.absolute-position.y,
-                root.width,
-                root.height
-            );
-        }
     }
-
     accessible-role: button;
-    accessible-label: root.tooltip;
+    accessible-label: root.label;
 }
 
-component ModeCheck inherits Rectangle {
+component SwitchToggle inherits Rectangle {
     in property <string> label;
     in property <bool> checked;
     callback toggled(bool);
-
-    horizontal-stretch: 0;
-    preferred-height: 24px;
-
+    height: 28px;
     HorizontalLayout {
-        spacing: 6px;
-        alignment: start;
-
+        spacing: 7px;
         Rectangle {
-            width: 15px;
-            height: 15px;
+            width: 38px;
+            height: 22px;
             y: (parent.height - self.height) / 2;
-            border-radius: 4px;
-            background: root.checked ? #0f766e : transparent;
-            border-width: root.checked ? 0px : 1.25px;
-            border-color: #88888866;
-
-            Text {
-                text: root.checked ? "✓" : "";
-                color: white;
-                font-size: 10px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            border-radius: 11px;
+            background: root.checked ? Theme.accent : #88888855;
+            animate background { duration: 140ms; }
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                y: 2px;
+                x: root.checked ? parent.width - self.width - 2px : 2px;
+                border-radius: 9px;
+                background: white;
+                animate x { duration: 140ms; easing: ease-in-out; }
             }
         }
-
         Text {
             text: root.label;
-            font-size: 12px;
+            font-size: 12.5px;
             color: Palette.foreground;
             vertical-alignment: center;
         }
     }
-
     TouchArea {
         mouse-cursor: pointer;
-        clicked => {
-            root.toggled(!root.checked);
+        clicked => { root.toggled(!root.checked); }
+    }
+}
+
+component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    callback selected(int);
+    height: 30px;
+    border-radius: 9px;
+    background: #88888814;
+    border-width: 1px;
+    border-color: #88888826;
+    HorizontalLayout {
+        padding: 3px;
+        spacing: 3px;
+        for opt[i] in root.options: Rectangle {
+            border-radius: 7px;
+            background: i == root.current ? Theme.accent : (seg-touch.has-hover ? #88888818 : transparent);
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: opt;
+                    font-size: 12px;
+                    font-weight: i == root.current ? 600 : 500;
+                    color: i == root.current ? white : Palette.foreground;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                }
+            }
+            seg-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.selected(i); }
+            }
         }
     }
 }
@@ -117,7 +120,7 @@ export struct NodeRow {
     region: string,
     detail: string,
     latency: string,
-    /// 0 = untested/gray, 1 = testing/blue, 2 = fast/green, 3 = medium/orange, 4 = slow/timeout/red
+    /// 0 = untested/UDP gray, 1 = testing blue, 2 = fast green, 3 = medium orange, 4 = slow/timeout red
     latency-level: int,
 }
 
@@ -132,9 +135,9 @@ export component MainWindow inherits Window {
     in-out property <image> window-icon;
     icon: root.window-icon;
     preferred-width: 960px;
-    preferred-height: 610px;
-    min-width: 760px;
-    min-height: 480px;
+    preferred-height: 640px;
+    min-width: 780px;
+    min-height: 500px;
 
     in-out property <string> subscription-url;
     in-out property <[GroupChip]> groups;
@@ -145,6 +148,9 @@ export component MainWindow inherits Window {
     in-out property <bool> running: false;
     in-out property <bool> system-proxy: true;
     in-out property <bool> tun-mode: false;
+    in-out property <int> mode-index: 0;
+    in-out property <string> search-query: "";
+    in-out property <bool> sort-by-latency: false;
     in-out property <string> status: "未启动";
     in-out property <string> hover-hint: "";
     in-out property <length> tooltip-x: 0px;
@@ -205,6 +211,9 @@ export component MainWindow inherits Window {
     callback select-node(int);
     callback toggle-system-proxy(bool);
     callback toggle-tun-mode(bool);
+    callback set-mode(int);
+    callback search-changed(string);
+    callback toggle-sort-latency(bool);
     callback test-node-latency(int);
     callback test-all-latency();
     callback open-settings();
@@ -218,445 +227,371 @@ export component MainWindow inherits Window {
     callback delete-editing-node();
 
     VerticalLayout {
-        padding: 14px;
-        spacing: 10px;
+        padding: 0px;
+        spacing: 0px;
 
-        // Top toolbar
-        HorizontalLayout {
-            spacing: 6px;
-            alignment: stretch;
-            height: 30px;
-
-            LineEdit {
-                placeholder-text: "粘贴订阅链接或订阅内容";
-                text <=> root.subscription-url;
-                horizontal-stretch: 1;
-            }
-            // Import / Add
-            IconButton {
-                tooltip: "导入订阅";
-                icon-path: "M12 5v14M5 12h14";
-                clicked => { root.import-subscription(root.subscription-url); }
-                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
-            }
-            // Test latency (lightning bolt)
-            IconButton {
-                tooltip: "测试当前分组延迟";
-                icon-path: "M13 2L4 14h7l-1 8 10-12h-7l0-8z";
-                clicked => { root.test-all-latency(); }
-                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
-            }
-            // Logs (document lines)
-            IconButton {
-                tooltip: "运行日志";
-                icon-path: "M7 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9 9h6M9 13h6M9 17h4";
-                clicked => { root.open-logs(); }
-                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
-            }
-            // Settings (gear)
-            IconButton {
-                tooltip: "设置";
-                icon-path: "M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z";
-                clicked => { root.open-settings(); }
-                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
-            }
-        }
-
-        // Group filter bar
-        HorizontalLayout {
-            spacing: 6px;
-            height: 28px;
-            alignment: start;
-
-            for g in root.groups: Rectangle {
-                height: 24px;
-                y: (parent.height - self.height) / 2;
-                border-radius: 12px;
-                background: g.name == root.active-group ? #0f766e : #88888810;
-                border-width: g.name == root.active-group ? 0px : 1px;
-                border-color: #88888824;
-
-                HorizontalLayout {
-                    padding-left: 11px;
-                    padding-right: 11px;
-                    Text {
-                        text: g.name + " · " + g.count;
-                        font-size: 11.5px;
-                        vertical-alignment: center;
-                        color: g.name == root.active-group ? white : Palette.foreground;
-                    }
-                }
-
-                TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { root.select-group(g.name); }
-                }
-            }
-
-            Rectangle { horizontal-stretch: 1; }
-
-            if root.active-group-is-subscription: IconButton {
-                compact: true;
-                y: (parent.height - self.height) / 2;
-                tooltip: "更新订阅";
-                icon-path: "M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5";
-                clicked => { root.refresh-active-subscription(); }
-                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
-            }
-            if root.active-group-is-subscription: IconButton {
-                compact: true;
-                danger: true;
-                y: (parent.height - self.height) / 2;
-                tooltip: "删除当前订阅分组";
-                icon-path: "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6";
-                clicked => { root.delete-active-group(); }
-                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
-            }
-        }
-
-        // Node table card (aligned header + grid rows)
+        // Brand bar
         Rectangle {
-            vertical-stretch: 1;
-            border-width: 1px;
-            border-color: #8888882a;
-            border-radius: 10px;
-            background: Palette.background;
-            clip: true;
-
-            VerticalLayout {
-                spacing: 0px;
-
-                // Table header
-                Rectangle {
-                    height: 30px;
-                    background: #8888880d;
-
-                    HorizontalLayout {
-                        padding-left: 0px;
-                        padding-right: 0px;
-                        spacing: 0px;
-
-                        Rectangle {
-                            horizontal-stretch: 2;
-                            preferred-width: 0px;
-                            min-width: 0px;
-                            clip: true;
-                            Text {
-                                x: 12px;
-                                width: parent.width - 20px;
-                                height: parent.height;
-                                text: "节点名称";
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: #888888;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
-                        Rectangle { width: 1px; background: #88888820; }
-                        Rectangle {
-                            width: 108px;
-                            Text {
-                                width: parent.width;
-                                height: parent.height;
-                                text: "分组";
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: #888888;
-                                vertical-alignment: center;
-                                horizontal-alignment: center;
-                            }
-                        }
-                        Rectangle { width: 1px; background: #88888820; }
-                        Rectangle {
-                            width: 124px;
-                            Text {
-                                width: parent.width;
-                                height: parent.height;
-                                text: "国家 / 地区";
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: #888888;
-                                vertical-alignment: center;
-                                horizontal-alignment: center;
-                            }
-                        }
-                        Rectangle { width: 1px; background: #88888820; }
-                        Rectangle {
-                            horizontal-stretch: 3;
-                            preferred-width: 0px;
-                            min-width: 0px;
-                            clip: true;
-                            Text {
-                                x: 12px;
-                                width: parent.width - 20px;
-                                height: parent.height;
-                                text: "协议 / 地址";
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: #888888;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
-                        Rectangle { width: 1px; background: #88888820; }
-                        Rectangle {
-                            width: 78px;
-                            Text {
-                                width: parent.width - 12px;
-                                height: parent.height;
-                                text: "延迟";
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: #888888;
-                                vertical-alignment: center;
-                                horizontal-alignment: right;
-                            }
-                        }
-                        Rectangle { width: 1px; background: #88888820; }
-                        Rectangle {
-                            width: 72px;
-                            Text {
-                                width: parent.width;
-                                height: parent.height;
-                                text: "操作";
-                                font-size: 11px;
-                                font-weight: 600;
-                                color: #888888;
-                                vertical-alignment: center;
-                                horizontal-alignment: center;
-                            }
-                        }
+            height: 58px;
+            background: @linear-gradient(90deg, #0891b2 0%, #0d9488 55%, #10b981 100%);
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                Image {
+                    source: root.window-icon;
+                    width: 38px;
+                    height: 38px;
+                    y: (parent.height - self.height) / 2;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 1px;
+                    Text {
+                        text: "TinyProxy";
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: white;
                     }
-
-                    // Bottom divider under header
-                    Rectangle {
-                        y: parent.height - 1px;
-                        height: 1px;
-                        width: parent.width;
-                        background: #88888826;
+                    Text {
+                        text: "简单 · 轻量 · 够用";
+                        font-size: 11px;
+                        color: #ffffffcc;
                     }
                 }
+                Rectangle { horizontal-stretch: 1; }
+                // Status pill
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 26px;
+                    border-radius: 13px;
+                    background: #ffffff2e;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 12px;
+                        spacing: 6px;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 4px;
+                            background: root.running ? #4ade80 : #ffffff99;
+                        }
+                        Text {
+                            text: root.running ? "运行中" : "已停止";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: white;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                // Power button
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    height: 36px;
+                    border-radius: 18px;
+                    background: root.running
+                        ? (power-touch.has-hover ? #b91c1c : Theme.danger)
+                        : (power-touch.has-hover ? #ffffff38 : #ffffff26);
+                    border-width: 1px;
+                    border-color: #ffffff66;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 18px;
+                        spacing: 7px;
+                        Text {
+                            text: "⏻";
+                            font-size: 15px;
+                            color: white;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: root.running ? "停止" : "启动";
+                            font-size: 13.5px;
+                            font-weight: 700;
+                            color: white;
+                            vertical-alignment: center;
+                        }
+                    }
+                    power-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-running(!root.running); }
+                    }
+                    accessible-role: button;
+                    accessible-label: root.running ? "停止代理" : "启动代理";
+                }
+            }
+        }
 
-                if root.nodes.length == 0: Rectangle {
-                    vertical-stretch: 1;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            vertical-stretch: 1;
+
+            // Subscription import row
+            HorizontalLayout {
+                spacing: 8px;
+                height: 32px;
+                LineEdit {
+                    placeholder-text: "粘贴订阅链接或订阅内容";
+                    text <=> root.subscription-url;
+                    horizontal-stretch: 1;
+                    accepted => { root.import-subscription(root.subscription-url); }
+                }
+                SmallButton {
+                    label: "导入订阅";
+                    primary: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.import-subscription(root.subscription-url); }
+                }
+                SmallButton {
+                    label: "测速";
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.test-all-latency(); }
+                }
+                SmallButton {
+                    label: "日志";
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.open-logs(); }
+                }
+                SmallButton {
+                    label: "设置";
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.open-settings(); }
+                }
+            }
+
+            // Mode + proxy switches + search/sort row
+            HorizontalLayout {
+                spacing: 14px;
+                height: 32px;
+                Segmented {
+                    options: ["规则分流", "全局代理", "直连"];
+                    current: root.mode-index;
+                    y: (parent.height - self.height) / 2;
+                    selected(i) => { root.set-mode(i); }
+                }
+                SwitchToggle {
+                    label: "系统代理";
+                    checked: root.system-proxy;
+                    y: (parent.height - self.height) / 2;
+                    toggled(next) => { root.toggle-system-proxy(next); }
+                }
+                SwitchToggle {
+                    label: "TUN 模式";
+                    checked: root.tun-mode;
+                    y: (parent.height - self.height) / 2;
+                    toggled(next) => { root.toggle-tun-mode(next); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                LineEdit {
+                    placeholder-text: "搜索节点 / 服务器 / 地区";
+                    text <=> root.search-query;
+                    width: 200px;
+                    edited => { root.search-changed(root.search-query); }
+                }
+                SwitchToggle {
+                    label: "按延迟排序";
+                    checked: root.sort-by-latency;
+                    y: (parent.height - self.height) / 2;
+                    toggled(next) => {
+                        root.sort-by-latency = next;
+                        root.toggle-sort-latency(next);
+                    }
+                }
+            }
+
+            // Group chips
+            HorizontalLayout {
+                spacing: 6px;
+                height: 28px;
+                alignment: start;
+                for g in root.groups: Rectangle {
+                    height: 25px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 12.5px;
+                    background: g.name == root.active-group ? Theme.accent : #88888812;
+                    border-width: g.name == root.active-group ? 0px : 1px;
+                    border-color: #8888882a;
+                    HorizontalLayout {
+                        padding-left: 11px;
+                        padding-right: 11px;
+                        Text {
+                            text: g.name + " · " + g.count;
+                            font-size: 11.5px;
+                            font-weight: g.name == root.active-group ? 600 : 500;
+                            vertical-alignment: center;
+                            color: g.name == root.active-group ? white : Palette.foreground;
+                        }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-group(g.name); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.active-group-is-subscription: SmallButton {
+                    label: "更新订阅";
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.refresh-active-subscription(); }
+                }
+                if root.active-group-is-subscription: SmallButton {
+                    label: "删除分组";
+                    danger: true;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { root.delete-active-group(); }
+                }
+            }
+
+            // Node list card
+            Rectangle {
+                vertical-stretch: 1;
+                border-width: 1px;
+                border-color: #8888882a;
+                border-radius: 12px;
+                background: Palette.background;
+                clip: true;
+
+                if root.nodes.length == 0: VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
                     Text {
-                        text: "暂无节点，请在上方粘贴订阅链接或内容后点击 + 导入";
+                        text: "暂无节点";
                         horizontal-alignment: center;
-                        vertical-alignment: center;
+                        font-size: 15px;
+                        font-weight: 600;
+                        color: Palette.foreground;
+                    }
+                    Text {
+                        text: "在上方粘贴订阅链接或内容，点击「导入订阅」";
+                        horizontal-alignment: center;
                         font-size: 12.5px;
-                        color: #888888;
+                        color: Palette.foreground;
+                        opacity: 0.55;
                     }
                 }
 
                 if root.nodes.length > 0: ListView {
-                    vertical-stretch: 1;
                     for node in root.nodes: Rectangle {
-                        height: 40px;
+                        height: 54px;
                         background: node.node-index == root.selected-node
-                            ? #0f766e14
-                            : (row-touch.has-hover ? #8888880a : transparent);
-
-                        // Left accent bar for selected row
+                            ? #0891b21a
+                            : (row-touch.has-hover ? #8888880d : transparent);
                         if node.node-index == root.selected-node: Rectangle {
                             x: 0;
-                            y: 0;
-                            width: 3px;
+                            width: 3.5px;
                             height: parent.height;
-                            background: #0f766e;
+                            background: @linear-gradient(180deg, #0891b2 0%, #10b981 100%);
                         }
-
                         row-touch := TouchArea {
                             clicked => {
                                 root.selected-node = node.node-index;
                                 root.select-node(node.node-index);
                             }
-                            double-clicked => {
-                                root.open-node-editor(node.node-index);
-                            }
+                            double-clicked => { root.open-node-editor(node.node-index); }
                         }
-
                         HorizontalLayout {
-                            padding-left: 0px;
-                            padding-right: 0px;
-                            spacing: 0px;
-
-                            // Column 1: Node name
-                            Rectangle {
-                                horizontal-stretch: 2;
-                                preferred-width: 0px;
-                                min-width: 0px;
-                                clip: true;
-                                Text {
-                                    x: 12px;
-                                    width: parent.width - 20px;
-                                    height: parent.height;
-                                    text: node.name;
-                                    font-size: 12.5px;
-                                    font-weight: node.node-index == root.selected-node ? 600 : 400;
-                                    color: Palette.foreground;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                            }
-                            Rectangle { width: 1px; background: #88888818; }
-
-                            // Column 2: Group
-                            Rectangle {
-                                width: 108px;
-                                clip: true;
-                                Text {
-                                    text: node.group;
-                                    font-size: 12px;
-                                    color: #666666;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                    width: parent.width - 12px;
-                                    height: parent.height;
-                                    x: 6px;
-                                }
-                            }
-                            Rectangle { width: 1px; background: #88888818; }
-
-                            // Column 3: Country / Region
-                            Rectangle {
-                                width: 124px;
-                                clip: true;
-                                Text {
-                                    width: parent.width - 12px;
-                                    height: parent.height;
-                                    x: 6px;
-                                    text: node.region != "" ? node.region : "--";
-                                    font-size: 12px;
-                                    color: node.region != "" ? #0f766e : #aaaaaa;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                            }
-                            Rectangle { width: 1px; background: #88888818; }
-
-                            // Column 4: Protocol / Address
-                            Rectangle {
-                                horizontal-stretch: 3;
-                                preferred-width: 0px;
-                                min-width: 0px;
-                                clip: true;
-                                Text {
-                                    x: 12px;
-                                    width: parent.width - 20px;
-                                    height: parent.height;
-                                    text: node.detail;
-                                    font-size: 12px;
-                                    color: #777777;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                }
-                            }
-                            Rectangle { width: 1px; background: #88888818; }
-
-                            // Column 5: Latency
-                            Rectangle {
-                                width: 78px;
-                                Text {
-                                    width: parent.width - 12px;
-                                    height: parent.height;
-                                    text: node.latency;
-                                    font-size: 12px;
-                                    font-weight: node.latency-level >= 2 ? 500 : 400;
-                                    vertical-alignment: center;
-                                    horizontal-alignment: right;
-                                    color: node.latency-level == 2 ? #0f766e
-                                         : node.latency-level == 3 ? #d97706
-                                         : node.latency-level == 4 ? #dc2626
-                                         : node.latency-level == 1 ? #2563eb
-                                         : #999999;
-                                }
-                            }
-                            Rectangle { width: 1px; background: #88888818; }
-
-                            // Column 6: Actions
-                            HorizontalLayout {
-                                width: 72px;
-                                spacing: 6px;
+                            padding-left: 14px;
+                            padding-right: 10px;
+                            spacing: 10px;
+                            VerticalLayout {
                                 alignment: center;
-
-                                IconButton {
-                                    compact: true;
-                                    y: (parent.height - self.height) / 2;
-                                    tooltip: "测试节点延迟";
-                                    icon-path: "M13 2L4 14h7l-1 8 10-12h-7l0-8z";
-                                    clicked => { root.test-node-latency(node.node-index); }
-                                    hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+                                spacing: 3px;
+                                horizontal-stretch: 1;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text {
+                                        text: node.name;
+                                        font-size: 13.5px;
+                                        font-weight: node.node-index == root.selected-node ? 650 : 550;
+                                        color: Palette.foreground;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                    if node.region != "": Rectangle {
+                                        height: 19px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 9.5px;
+                                        background: #10b9811f;
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: node.region;
+                                                font-size: 10.5px;
+                                                font-weight: 600;
+                                                color: #059669;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
                                 }
-                                IconButton {
-                                    compact: true;
-                                    y: (parent.height - self.height) / 2;
-                                    tooltip: "查看/编辑节点";
-                                    icon-path: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z";
-                                    clicked => { root.open-node-editor(node.node-index); }
-                                    hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+                                Text {
+                                    text: node.detail + " · " + node.group;
+                                    font-size: 11.5px;
+                                    color: Palette.foreground;
+                                    opacity: 0.55;
+                                    overflow: elide;
                                 }
+                            }
+                            Text {
+                                text: node.latency;
+                                width: 76px;
+                                font-size: 13px;
+                                font-weight: node.latency-level >= 2 ? 650 : 500;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                                color: node.latency-level == 2 ? #059669
+                                     : node.latency-level == 3 ? #d97706
+                                     : node.latency-level == 4 ? Theme.danger
+                                     : node.latency-level == 1 ? Theme.accent
+                                     : Palette.foreground;
+                                opacity: node.latency-level == 0 ? 0.45 : 1;
+                            }
+                            SmallButton {
+                                label: "测速";
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.test-node-latency(node.node-index); }
+                            }
+                            SmallButton {
+                                label: "编辑";
+                                y: (parent.height - self.height) / 2;
+                                clicked => { root.open-node-editor(node.node-index); }
                             }
                         }
-
-                        // Subtle horizontal grid line
                         Rectangle {
                             y: parent.height - 1px;
                             height: 1px;
-                            x: 0;
-                            width: parent.width;
-                            background: #8888881a;
+                            x: 14px;
+                            width: parent.width - 14px;
+                            background: #8888881c;
                         }
                     }
                 }
             }
-        }
 
-        // Bottom control bar
-        HorizontalLayout {
-            spacing: 14px;
-            height: 30px;
-            alignment: stretch;
-
-            ModeCheck {
-                label: "系统代理";
-                checked: root.system-proxy;
-                toggled(next) => {
-                    root.toggle-system-proxy(next);
+            // Status bar (own line)
+            HorizontalLayout {
+                height: 20px;
+                spacing: 8px;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: root.running ? Theme.accent-2 : #88888888;
                 }
-            }
-            ModeCheck {
-                label: "TUN 模式";
-                checked: root.tun-mode;
-                toggled(next) => {
-                    root.toggle-tun-mode(next);
+                Text {
+                    text: root.status;
+                    font-size: 12px;
+                    color: Palette.foreground;
+                    opacity: 0.75;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
                 }
-            }
-
-            Rectangle { horizontal-stretch: 1; }
-
-            Text {
-                text: root.status;
-                font-size: 12px;
-                vertical-alignment: center;
-                color: #777777;
-                overflow: elide;
-            }
-
-            // Start / Stop primary icon button
-            IconButton {
-                primary: !root.running;
-                danger: root.running;
-                filled-icon: true;
-                y: (parent.height - self.height) / 2;
-                tooltip: root.running ? "停止代理" : "启动代理";
-                icon-path: root.running
-                    ? "M7 7h10v10H7z"
-                    : "M8 5v14l11-7z";
-                clicked => { root.toggle-running(!root.running); }
-                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
             }
         }
     }
@@ -1071,7 +1006,7 @@ export component MainWindow inherits Window {
                         y: 0;
                         height: parent.height;
                         border-radius: 4px;
-                        background: #0f766e;
+                        background: #0891b2;
                         width: parent.width * max(0.0, min(1.0, root.core-download-progress));
                     }
                 }
@@ -1087,7 +1022,7 @@ export component MainWindow inherits Window {
                         text: Math.round(max(0.0, min(1.0, root.core-download-progress)) * 100) + "%";
                         font-size: 11.5px;
                         font-weight: 600;
-                        color: #0f766e;
+                        color: #0891b2;
                     }
                 }
 

@@ -182,6 +182,16 @@ impl CoreProcess {
             }
         }
 
+        // Verify the core actually stays up (e.g. port already in use makes
+        // it exit immediately); callers must not enable the system proxy or
+        // report "running" for a dead core.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(io::Error::other(format!(
+                "sing-box 启动后立即退出（{status}），请查看运行日志"
+            )));
+        }
+
         self.child = Some(child);
         Ok(())
     }
@@ -229,9 +239,10 @@ impl CoreProcess {
 
         let pid_str = std::fs::read_to_string(&pid_path)
             .map_err(|e| io::Error::other(format!("读取提权内核 PID 失败：{e}")))?;
-        let pid: u32 = pid_str.trim().parse().map_err(|_| {
-            io::Error::other(format!("无法解析提权后的内核 PID：{pid_str:?}"))
-        })?;
+        let pid: u32 = pid_str
+            .trim()
+            .parse()
+            .map_err(|_| io::Error::other(format!("无法解析提权后的内核 PID：{pid_str:?}")))?;
         self.privileged_pid = Some(pid);
         self.pid_path = Some(pid_path);
 

@@ -32,11 +32,12 @@ mod tests {
 
     #[test]
     fn returns_none_for_invalid_host() {
-        let ms = measure_tcp_latency(
-            "nonexistent.invalid.local",
-            443,
-            Duration::from_millis(300),
-        );
+        // A just-closed local port refuses connections deterministically,
+        // unlike unroutable IPs which some networks intercept/proxy.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let ms = measure_tcp_latency("127.0.0.1", port, Duration::from_millis(300));
         assert!(ms.is_none());
     }
 }
