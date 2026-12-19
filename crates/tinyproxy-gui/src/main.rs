@@ -10,10 +10,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
+use tinyproxy_core::autostart::set_launch_at_login;
 use tinyproxy_core::config::{generate_config, load_settings, save_settings, Mode, Settings};
 use tinyproxy_core::core_download::{download_core, format_bytes, DownloadProgress};
 use tinyproxy_core::core_proc::{cleanup_stale_core, find_core_binary, CoreProcess};
-use tinyproxy_core::geo::{ensure_geoip_db, lookup_region, region_from_name};
+use tinyproxy_core::geo::{
+    download_geoip_with_progress, ensure_geoip_db, geoip_db_path, lookup_region, region_from_name,
+};
 use tinyproxy_core::latency::measure_tcp_latency;
 use tinyproxy_core::node::{
     load_nodes, load_subscriptions, save_nodes, save_subscriptions, Node, SubscriptionSource,
@@ -68,6 +71,7 @@ struct AppState {
     list_generation: u64,
     logs: VecDeque<String>,
     download_cancel: Option<Arc<AtomicBool>>,
+    geoip_download_cancel: Option<Arc<AtomicBool>>,
     start_after_download: bool,
     search_query: String,
     sort_by_latency: bool,
@@ -493,6 +497,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_window_icon(slint::Image::from_rgba8(
         slint::SharedPixelBuffer::clone_from_slice(icon_data::WINDOW_ICON_RGBA_128, 128, 128),
     ));
+    ui.set_brand_icon(slint::Image::from_rgba8(
+        slint::SharedPixelBuffer::clone_from_slice(icon_data::BRAND_ICON_RGBA_128, 128, 128),
+    ));
     // macOS does not use Window.icon for the Dock; set NSApplication icon explicitly
     // both before and shortly after the event loop starts so winit initialization
     // cannot overwrite or skip it.
@@ -527,6 +534,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let (core_log_tx, core_log_rx) = std::sync::mpsc::channel::<String>();
     let (ip_tx, ip_rx) = std::sync::mpsc::channel::<(u64, usize, Option<String>)>();
     let (download_tx, download_rx) = std::sync::mpsc::channel::<DownloadProgress>();
+    let (geoip_tx, geoip_rx) = std::sync::mpsc::channel::<DownloadProgress>();
 
     let state = Rc::new(RefCell::new(AppState {
         nodes: initial_nodes,
@@ -539,6 +547,7 @@ fn main() -> Result<(), slint::PlatformError> {
         list_generation: 0,
         logs: VecDeque::new(),
         download_cancel: None,
+        geoip_download_cancel: None,
         start_after_download: false,
         search_query: String::new(),
         sort_by_latency: false,
@@ -955,21 +964,68 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Helper to trigger background GeoIP database download with progress UI.
+    let spawn_geoip_download = {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let geoip_tx = geoip_tx.clone();
+        move |only_if_missing: bool| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            {
+                let mut s = state.borrow_mut();
+                if only_if_missing && geoip_db_path(&s.data_dir).is_file() {
+                    return;
+                }
+                if s.geoip_download_cancel.is_some() {
+                    ui.set_show_geoip_dl_item(true);
+                    ui.set_show_core_download(true);
+                    return;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                s.geoip_download_cancel = Some(cancel.clone());
+                let dir = s.data_dir.clone();
+                append_log(
+                    Some(&ui),
+                    &mut s,
+                    if only_if_missing {
+                        "未检测到 GeoIP 国家数据包，开始自动下载..."
+                    } else {
+                        "开始下载/更新 GeoIP 国家数据包..."
+                    },
+                );
+                let tx_bg = geoip_tx.clone();
+                std::thread::spawn(move || download_geoip_with_progress(dir, cancel, tx_bg));
+            }
+            ui.set_geoip_updating(true);
+            ui.set_geoip_status_text("正在下载更新...".into());
+            ui.set_geoip_download_stage("正在准备下载国家数据包...".into());
+            ui.set_geoip_download_progress(0.0);
+            ui.set_geoip_download_detail("".into());
+            ui.set_show_geoip_dl_item(true);
+            ui.set_show_core_download(true);
+        }
+    };
+
     // Helper to trigger background core download with progress dialog
     let begin_core_download = {
         let state = state.clone();
         let ui_weak = ui.as_weak();
         let download_tx = download_tx.clone();
+        let spawn_geoip_download = spawn_geoip_download.clone();
         move |auto_start: bool| {
             let Some(ui) = ui_weak.upgrade() else {
                 return;
             };
+            spawn_geoip_download(true);
             {
                 let mut s = state.borrow_mut();
                 if s.download_cancel.is_some() {
                     if auto_start {
                         s.start_after_download = true;
                     }
+                    ui.set_show_core_dl_item(true);
                     ui.set_show_core_download(true);
                     return;
                 }
@@ -984,14 +1040,42 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_core_download_stage("正在准备下载 sing-box 内核...".into());
             ui.set_core_download_progress(0.0);
             ui.set_core_download_detail("".into());
+            ui.set_show_core_dl_item(true);
             ui.set_show_core_download(true);
         }
     };
+
+    // On first launch, pop the progress dialog immediately for any missing package.
+    {
+        let (need_core, need_geoip) = {
+            let s = state.borrow();
+            (
+                find_core_binary(&s.data_dir).is_none(),
+                !geoip_db_path(&s.data_dir).is_file(),
+            )
+        };
+        if need_core {
+            begin_core_download(false);
+        } else if need_geoip {
+            spawn_geoip_download(true);
+        }
+    }
 
     {
         let begin = begin_core_download.clone();
         ui.on_redownload_core(move || {
             begin(false);
+        });
+    }
+
+    {
+        let spawn_geoip_download = spawn_geoip_download.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_redownload_geoip(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_show_settings(false);
+            }
+            spawn_geoip_download(false);
         });
     }
 
@@ -1003,11 +1087,17 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(cancel) = s.download_cancel.take() {
                 cancel.store(true, Ordering::Relaxed);
             }
+            if let Some(cancel) = s.geoip_download_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
             s.start_after_download = false;
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_geoip_updating(false);
+                ui.set_show_core_dl_item(false);
+                ui.set_show_geoip_dl_item(false);
                 ui.set_show_core_download(false);
-                ui.set_status("已取消内核下载".into());
-                append_log(Some(&ui), &mut s, "已取消内核下载");
+                ui.set_status("已取消下载".into());
+                append_log(Some(&ui), &mut s, "已取消组件下载");
             }
         });
     }
@@ -1020,6 +1110,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui = ui_weak.unwrap();
             let s = state.borrow();
             ui.set_draft_minimize_to_tray(s.settings.minimize_to_tray);
+            ui.set_draft_launch_at_login(s.settings.launch_at_login);
             ui.set_draft_auto_start_proxy(s.settings.auto_start_proxy);
             ui.set_draft_mixed_port(s.settings.mixed_port.to_string().into());
             ui.set_draft_api_port(s.settings.api_port.to_string().into());
@@ -1035,6 +1126,18 @@ fn main() -> Result<(), slint::PlatformError> {
                 None => "未安装（启动时自动下载）".to_string(),
             };
             ui.set_core_status_text(core_label.into());
+            let geoip_path = geoip_db_path(&s.data_dir);
+            let geoip_label = if geoip_path.is_file() {
+                let size = std::fs::metadata(&geoip_path)
+                    .map(|m| format_bytes(m.len()))
+                    .unwrap_or_else(|_| "未知大小".to_string());
+                format!("已安装（{size}）")
+            } else {
+                "未安装".to_string()
+            };
+            if !ui.get_geoip_updating() {
+                ui.set_geoip_status_text(geoip_label.into());
+            }
             ui.set_settings_error("".into());
             ui.set_show_settings(true);
         });
@@ -1069,7 +1172,15 @@ fn main() -> Result<(), slint::PlatformError> {
 
             let mut s = state.borrow_mut();
             let old_ports_mode = (s.settings.mixed_port, s.settings.api_port, s.settings.mode);
+            let launch_at_login = ui.get_draft_launch_at_login();
+            if launch_at_login != s.settings.launch_at_login {
+                if let Err(e) = set_launch_at_login(launch_at_login) {
+                    ui.set_settings_error(e.into());
+                    return;
+                }
+            }
             s.settings.minimize_to_tray = ui.get_draft_minimize_to_tray();
+            s.settings.launch_at_login = launch_at_login;
             s.settings.auto_start_proxy = ui.get_draft_auto_start_proxy();
             s.settings.mixed_port = mixed_port;
             s.settings.api_port = api_port;
@@ -1291,6 +1402,111 @@ fn main() -> Result<(), slint::PlatformError> {
             slint::TimerMode::Repeated,
             Duration::from_millis(120),
             move || {
+                // Drain GeoIP database download progress updates
+                while let Ok(progress) = geoip_rx.try_recv() {
+                    let ui_opt = ui_weak.upgrade();
+                    match progress {
+                        DownloadProgress::Stage(stage) => {
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_geoip_download_stage(stage.into());
+                                ui.set_geoip_download_detail("".into());
+                            }
+                        }
+                        DownloadProgress::Progress {
+                            stage,
+                            downloaded,
+                            total,
+                        } => {
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_geoip_download_stage(stage.into());
+                                if total > 0 {
+                                    let ratio = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                                    ui.set_geoip_download_progress(ratio);
+                                    ui.set_geoip_download_detail(
+                                        format!(
+                                            "{} / {}",
+                                            format_bytes(downloaded),
+                                            format_bytes(total)
+                                        )
+                                        .into(),
+                                    );
+                                } else {
+                                    ui.set_geoip_download_detail(format_bytes(downloaded).into());
+                                }
+                            }
+                        }
+                        DownloadProgress::Done(path) => {
+                            let size = std::fs::metadata(&path)
+                                .map(|m| format_bytes(m.len()))
+                                .unwrap_or_else(|_| "未知大小".to_string());
+                            let label = format!("已安装（{size}）");
+                            let msg = format!("GeoIP 国家数据包更新完成（{size}）");
+                            let (pending, all_done) = {
+                                let mut s = state.borrow_mut();
+                                s.geoip_download_cancel = None;
+                                append_log(ui_opt.as_ref(), &mut s, &msg);
+                                let list: Vec<(usize, String, String)> = s
+                                    .nodes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, n)| n.region.is_none())
+                                    .map(|(i, n)| (i, n.name.clone(), n.server.clone()))
+                                    .collect();
+                                (
+                                    (list, s.list_generation, s.data_dir.clone()),
+                                    s.download_cancel.is_none(),
+                                )
+                            };
+                            if !pending.0.is_empty() {
+                                spawn_region_lookups(pending.0, pending.1, pending.2, &ip_tx);
+                            }
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_geoip_updating(false);
+                                ui.set_geoip_status_text(label.into());
+                                ui.set_geoip_download_progress(1.0);
+                                ui.set_geoip_download_stage("国家数据包已就绪".into());
+                                if all_done {
+                                    ui.set_show_core_dl_item(false);
+                                    ui.set_show_geoip_dl_item(false);
+                                    ui.set_show_core_download(false);
+                                }
+                                ui.set_status(msg.into());
+                            }
+                        }
+                        DownloadProgress::Cancelled => {
+                            let all_done = {
+                                let mut s = state.borrow_mut();
+                                s.geoip_download_cancel = None;
+                                s.download_cancel.is_none()
+                            };
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_geoip_updating(false);
+                                ui.set_show_geoip_dl_item(false);
+                                if all_done {
+                                    ui.set_show_core_download(false);
+                                }
+                            }
+                        }
+                        DownloadProgress::Failed(err) => {
+                            let all_done = {
+                                let mut s = state.borrow_mut();
+                                s.geoip_download_cancel = None;
+                                append_log(ui_opt.as_ref(), &mut s, &err);
+                                s.download_cancel.is_none()
+                            };
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_geoip_updating(false);
+                                ui.set_geoip_status_text("更新失败".into());
+                                ui.set_show_geoip_dl_item(false);
+                                if all_done {
+                                    ui.set_show_core_download(false);
+                                }
+                                ui.set_status(err.into());
+                            }
+                        }
+                    }
+                }
+
                 // Drain core download progress updates
                 while let Ok(progress) = download_rx.try_recv() {
                     let ui_opt = ui_weak.upgrade();
@@ -1325,7 +1541,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         }
                         DownloadProgress::Done(path) => {
-                            let auto_start = {
+                            let (auto_start, all_done) = {
                                 let mut s = state.borrow_mut();
                                 s.download_cancel = None;
                                 let start = s.start_after_download;
@@ -1335,11 +1551,16 @@ fn main() -> Result<(), slint::PlatformError> {
                                     &mut s,
                                     format!("sing-box 内核已安装：{}", path.display()),
                                 );
-                                start
+                                (start, s.geoip_download_cancel.is_none())
                             };
                             if let Some(ui) = ui_opt.as_ref() {
                                 ui.set_core_download_progress(1.0);
-                                ui.set_show_core_download(false);
+                                ui.set_core_download_stage("sing-box 内核已就绪".into());
+                                if all_done {
+                                    ui.set_show_core_dl_item(false);
+                                    ui.set_show_geoip_dl_item(false);
+                                    ui.set_show_core_download(false);
+                                }
                                 ui.set_status("sing-box 内核下载完成".into());
                                 if auto_start {
                                     ui.invoke_toggle_running(true);
@@ -1347,20 +1568,32 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         }
                         DownloadProgress::Cancelled => {
-                            let mut s = state.borrow_mut();
-                            s.download_cancel = None;
-                            s.start_after_download = false;
+                            let all_done = {
+                                let mut s = state.borrow_mut();
+                                s.download_cancel = None;
+                                s.start_after_download = false;
+                                s.geoip_download_cancel.is_none()
+                            };
                             if let Some(ui) = ui_opt.as_ref() {
-                                ui.set_show_core_download(false);
+                                ui.set_show_core_dl_item(false);
+                                if all_done {
+                                    ui.set_show_core_download(false);
+                                }
                             }
                         }
                         DownloadProgress::Failed(err) => {
-                            let mut s = state.borrow_mut();
-                            s.download_cancel = None;
-                            s.start_after_download = false;
-                            append_log(ui_opt.as_ref(), &mut s, &err);
+                            let all_done = {
+                                let mut s = state.borrow_mut();
+                                s.download_cancel = None;
+                                s.start_after_download = false;
+                                append_log(ui_opt.as_ref(), &mut s, &err);
+                                s.geoip_download_cancel.is_none()
+                            };
                             if let Some(ui) = ui_opt.as_ref() {
-                                ui.set_show_core_download(false);
+                                ui.set_show_core_dl_item(false);
+                                if all_done {
+                                    ui.set_show_core_download(false);
+                                }
                                 ui.set_status(err.into());
                             }
                         }

@@ -75,6 +75,9 @@ pub struct Settings {
     /// Minimize to tray instead of quitting when closing the main window.
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    /// Register the app to start automatically on OS login.
+    #[serde(default)]
+    pub launch_at_login: bool,
     /// Automatically restart the proxy on launch if it was running before exit.
     #[serde(default = "default_true")]
     pub auto_start_proxy: bool,
@@ -99,6 +102,7 @@ impl Default for Settings {
             system_proxy: true,
             tun_enabled: false,
             minimize_to_tray: true,
+            launch_at_login: false,
             auto_start_proxy: true,
             was_running: false,
             network_service: default_network_service(),

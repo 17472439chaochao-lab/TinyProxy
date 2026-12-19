@@ -8,6 +8,7 @@
 //! - manage the core process lifecycle,
 //! - toggle the operating system's proxy settings.
 
+pub mod autostart;
 pub mod config;
 pub mod core_download;
 pub mod core_proc;
@@ -18,8 +19,12 @@ pub mod node;
 pub mod subscription;
 pub mod sysproxy;
 
+pub use autostart::set_launch_at_login;
 pub use config::{generate_config, load_settings, save_settings, Mode, Settings};
-pub use geo::{ensure_geoip_db, lookup_region, region_from_name};
+pub use geo::{
+    download_geoip_with_progress, ensure_geoip_db, geoip_db_path, lookup_region, region_from_name,
+    update_geoip_db,
+};
 pub use ip_info::{check_ip_region, IpRegionInfo};
 pub use latency::measure_tcp_latency;
 pub use node::{

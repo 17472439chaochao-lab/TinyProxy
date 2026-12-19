@@ -7,9 +7,13 @@
 use std::io::Read;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::core_download::DownloadProgress;
 
 use serde::Deserialize;
 
@@ -873,6 +877,174 @@ fn resolve_server_ip(server: &str) -> Option<IpAddr> {
         .ok()?
         .next()
         .map(|addr| addr.ip())
+}
+
+/// Force-download the latest offline DB-IP Country Lite database into
+/// `<data_dir>/geoip/`, replacing any existing copy only after verification.
+/// Blocking (network) — call from a background thread.
+pub fn update_geoip_db(data_dir: &Path) -> Result<PathBuf, String> {
+    let path = geoip_db_path(data_dir);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (year, month) = year_month_utc(now);
+    let mut last_err = String::from("下载 GeoIP 数据库失败");
+    for url in candidate_urls(year, month) {
+        match download_db(&url, &path) {
+            Ok(()) => return Ok(path),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+/// Force-download the latest offline DB-IP Country Lite database with
+/// real-time progress reporting and cancellation support.
+pub fn download_geoip_with_progress(
+    data_dir: PathBuf,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<DownloadProgress>,
+) {
+    let send = |p: DownloadProgress| {
+        let _ = tx.send(p);
+    };
+
+    let dest = geoip_db_path(&data_dir);
+    let Some(dir) = dest.parent() else {
+        send(DownloadProgress::Failed("geoip 目录无效".to_string()));
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        send(DownloadProgress::Failed(format!("创建 geoip 目录失败：{e}")));
+        return;
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (year, month) = year_month_utc(now);
+
+    let mut last_err = String::from("下载 GeoIP 数据库失败");
+    for url in candidate_urls(year, month) {
+        if cancel.load(Ordering::Relaxed) {
+            send(DownloadProgress::Cancelled);
+            return;
+        }
+        send(DownloadProgress::Stage("正在连接 DB-IP 国家数据库...".to_string()));
+
+        // Best-effort Content-Length lookup so the progress bar shows a ratio.
+        let expected_size = Command::new("curl")
+            .args(["-fsSLI", "--max-time", "10", "-A", "TinyProxy/0.1", &url])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let text = String::from_utf8_lossy(&o.stdout);
+                text.lines().rev().find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(0);
+
+        let gz_path = dest.with_extension("mmdb.gz.tmp");
+        let _ = std::fs::remove_file(&gz_path);
+        let stage = "正在下载 DB-IP 国家数据包...".to_string();
+        send(DownloadProgress::Progress {
+            stage: stage.clone(),
+            downloaded: 0,
+            total: expected_size,
+        });
+
+        let mut child = match Command::new("curl")
+            .args(["-fsSL", "--max-time", "60", "-A", "TinyProxy/0.1", "-o"])
+            .arg(&gz_path)
+            .arg(&url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = format!("调用 curl 失败：{e}");
+                continue;
+            }
+        };
+
+        let mut failed_wait = false;
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&gz_path);
+                send(DownloadProgress::Cancelled);
+                return;
+            }
+            let downloaded = std::fs::metadata(&gz_path).map(|m| m.len()).unwrap_or(0);
+            send(DownloadProgress::Progress {
+                stage: stage.clone(),
+                downloaded,
+                total: expected_size.max(downloaded),
+            });
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&gz_path);
+                    last_err = format!("监控 GeoIP 下载进程失败：{e}");
+                    failed_wait = true;
+                    break std::process::ExitStatus::default();
+                }
+            }
+        };
+
+        if failed_wait {
+            continue;
+        }
+        if !status.success() {
+            let _ = std::fs::remove_file(&gz_path);
+            last_err = format!("下载 GeoIP 库失败（{url}）");
+            continue;
+        }
+
+        send(DownloadProgress::Stage("正在解压并校验国家数据库...".to_string()));
+        let gz = match std::fs::File::open(&gz_path) {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        let mut raw = Vec::new();
+        if let Err(e) = flate2::read::GzDecoder::new(gz).read_to_end(&mut raw) {
+            let _ = std::fs::remove_file(&gz_path);
+            last_err = format!("解压 GeoIP 库失败：{e}");
+            continue;
+        }
+        let _ = std::fs::remove_file(&gz_path);
+
+        if let Err(e) = maxminddb::Reader::from_source(raw.clone()) {
+            last_err = format!("GeoIP 库无效：{e}");
+            continue;
+        }
+        let tmp = dest.with_extension("mmdb.tmp");
+        if let Err(e) = std::fs::write(&tmp, &raw).and_then(|_| std::fs::rename(&tmp, &dest)) {
+            let _ = std::fs::remove_file(&tmp);
+            last_err = format!("保存 GeoIP 库失败：{e}");
+            continue;
+        }
+
+        send(DownloadProgress::Done(dest));
+        return;
+    }
+
+    send(DownloadProgress::Failed(last_err));
 }
 
 /// Region label for a node server via the local database (DNS

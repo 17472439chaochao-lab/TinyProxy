@@ -163,6 +163,13 @@ impl CoreProcess {
             .stderr(Stdio::piped())
             .spawn()?;
 
+        #[cfg(target_os = "macos")]
+        {
+            let pid_path = work_dir.join("core.pid");
+            let _ = std::fs::write(&pid_path, child.id().to_string());
+            self.pid_path = Some(pid_path);
+        }
+
         if let Some(tx) = log_tx {
             if let Some(stdout) = child.stdout.take() {
                 let tx_out = tx.clone();
