@@ -286,11 +286,20 @@ export component MainWindow inherits Window {
                         padding-left: 14px;
                         padding-right: 14px;
                         spacing: 6px;
-                        Text {
-                            text: "⏻";
-                            font-size: 15px;
-                            color: white;
-                            vertical-alignment: center;
+                        Path {
+                            width: 15px;
+                            height: 15px;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: "M12 2v10M18.36 6.64a9 9 0 1 1-12.73 0";
+                            fill: transparent;
+                            stroke: white;
+                            stroke-width: 2.2px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
                         }
                         Text {
                             text: root.running ? "停止" : "启动";

@@ -102,10 +102,9 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        use std::process::Command;
         const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         let output = if enabled {
-            Command::new("reg")
+            crate::silent_command("reg")
                 .args([
                     "add",
                     RUN_KEY,
@@ -119,7 +118,7 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
                 ])
                 .output()
         } else {
-            Command::new("reg")
+            crate::silent_command("reg")
                 .args(["delete", RUN_KEY, "/v", "TinyProxy", "/f"])
                 .output()
         }

@@ -2,7 +2,7 @@
 //! real-time progress reporting and cancellation support.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -61,7 +61,7 @@ fn resolve_latest_release(target: &str) -> Result<(String, String, u64), String>
         }
     }
 
-    let output = Command::new("curl")
+    let output = crate::silent_command("curl")
         .args([
             "-fsSL",
             "--max-time",
@@ -131,6 +131,15 @@ fn find_extracted_binary(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Build candidate download URLs: acceleration mirror first, then direct GitHub.
+pub fn mirror_urls(url: &str) -> Vec<String> {
+    if url.starts_with("https://github.com/") {
+        vec![format!("https://gh-proxy.com/{url}"), url.to_string()]
+    } else {
+        vec![url.to_string()]
+    }
+}
+
 /// Download and install the `sing-box` binary into `<data_dir>/core/`.
 ///
 /// Designed to run on a background thread; reports progress over `tx` and
@@ -187,84 +196,129 @@ pub fn download_core(
     };
     let archive_path = tmp_dir.join(archive_name);
 
-    let stage_label = format!("正在下载 sing-box {tag}（{target}）...");
-    send(DownloadProgress::Progress {
-        stage: stage_label.clone(),
-        downloaded: 0,
-        total: expected_size,
-    });
+    let candidates = mirror_urls(&url);
+    let mut last_err = String::from("下载失败");
+    let mut downloaded_ok = false;
 
-    let mut child = match Command::new("curl")
-        .args(["-fSL", "--max-time", "300", "-A", "TinyProxy/0.1", "-o"])
-        .arg(&archive_path)
-        .arg(&url)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            send(DownloadProgress::Failed(format!("启动下载失败：{e}")));
-            return;
-        }
-    };
-
-    let status = loop {
+    for (idx, candidate_url) in candidates.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
             let _ = std::fs::remove_dir_all(&tmp_dir);
             send(DownloadProgress::Cancelled);
             return;
         }
-
-        let downloaded = std::fs::metadata(&archive_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let source_label = if candidates.len() > 1 {
+            if idx == 0 {
+                "加速镜像"
+            } else {
+                "官方源"
+            }
+        } else {
+            "默认源"
+        };
+        let stage_label = format!("正在下载 sing-box {tag}（{target} · {source_label}）...");
         send(DownloadProgress::Progress {
             stage: stage_label.clone(),
-            downloaded,
-            total: expected_size.max(downloaded),
+            downloaded: std::fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0),
+            total: expected_size,
         });
 
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+        let mut child = match crate::silent_command("curl")
+            .args([
+                "-fSL",
+                "-C",
+                "-",
+                "--connect-timeout",
+                "8",
+                "--speed-limit",
+                "20480",
+                "--speed-time",
+                "12",
+                "--max-time",
+                "300",
+                "-A",
+                "TinyProxy/0.1",
+                "-o",
+            ])
+            .arg(&archive_path)
+            .arg(candidate_url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
             Err(e) => {
+                last_err = format!("启动下载失败：{e}");
+                continue;
+            }
+        };
+
+        let mut wait_failed = false;
+        let status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = std::fs::remove_dir_all(&tmp_dir);
-                send(DownloadProgress::Failed(format!("监控下载进程失败：{e}")));
+                send(DownloadProgress::Cancelled);
                 return;
             }
-        }
-    };
 
-    if !status.success() {
+            let downloaded = std::fs::metadata(&archive_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            send(DownloadProgress::Progress {
+                stage: stage_label.clone(),
+                downloaded,
+                total: expected_size.max(downloaded),
+            });
+
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => std::thread::sleep(Duration::from_millis(150)),
+                Err(e) => {
+                    last_err = format!("监控下载进程失败：{e}");
+                    wait_failed = true;
+                    break std::process::ExitStatus::default();
+                }
+            }
+        };
+
+        if wait_failed {
+            continue;
+        }
+        if status.success() {
+            downloaded_ok = true;
+            break;
+        }
+
         let mut stderr_msg = String::new();
         if let Some(mut err_pipe) = child.stderr.take() {
             use std::io::Read;
             let _ = err_pipe.read_to_string(&mut stderr_msg);
         }
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         let msg = stderr_msg.trim();
-        send(DownloadProgress::Failed(if msg.is_empty() {
-            format!("下载失败（退出码 {status}）")
+        last_err = if msg.is_empty() {
+            format!("从 {source_label} 下载失败（退出码 {status}）")
         } else {
-            format!("下载失败：{msg}")
-        }));
+            format!("从 {source_label} 下载失败：{msg}")
+        };
+    }
+
+    if !downloaded_ok {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        send(DownloadProgress::Failed(last_err));
         return;
     }
 
     send(DownloadProgress::Stage("正在解压并安装内核...".to_string()));
     let extract_status = if archive_name.ends_with(".zip") {
-        Command::new("tar")
+        crate::silent_command("tar")
             .arg("-xf")
             .arg(&archive_path)
             .arg("-C")
             .arg(&tmp_dir)
             .status()
     } else {
-        Command::new("tar")
+        crate::silent_command("tar")
             .arg("-xzf")
             .arg(&archive_path)
             .arg("-C")
@@ -330,5 +384,14 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn builds_mirror_fallback_urls_for_github() {
+        let gh = "https://github.com/SagerNet/sing-box/releases/download/v1.14.10/sing-box.tar.gz";
+        let urls = mirror_urls(gh);
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].starts_with("https://gh-proxy.com/"));
+        assert_eq!(urls[1], gh);
     }
 }

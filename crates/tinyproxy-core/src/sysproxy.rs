@@ -10,7 +10,6 @@
 //!   it; KDE uses its own config and is not handled yet).
 
 use std::io;
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
@@ -144,7 +143,7 @@ fn gsettings(args: &[&str]) -> Vec<String> {
 pub fn run_commands(commands: &[Vec<String>]) -> io::Result<()> {
     for cmd in commands {
         let (program, args) = cmd.split_first().expect("command must not be empty");
-        let status = Command::new(program).args(args).status()?;
+        let status = crate::silent_command(program).args(args).status()?;
         if !status.success() {
             return Err(io::Error::other(format!(
                 "command failed: {}",

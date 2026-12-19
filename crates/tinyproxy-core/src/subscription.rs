@@ -7,7 +7,6 @@
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::process::Command;
 
 use crate::node::Node;
 
@@ -21,7 +20,7 @@ pub fn fetch_subscription(url: &str) -> Result<String, String> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("订阅链接必须以 http:// 或 https:// 开头".to_string());
     }
-    let output = Command::new("curl")
+    let output = crate::silent_command("curl")
         .args(["-fsSL", "--max-time", "20", "-A", "TinyProxy/0.1", url])
         .output()
         .map_err(|e| format!("调用 curl 失败：{e}"))?;

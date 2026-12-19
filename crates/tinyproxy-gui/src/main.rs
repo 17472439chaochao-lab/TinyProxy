@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! TinyProxy desktop entry point (Slint UI over tinyproxy-core).
 
 use std::cell::RefCell;
@@ -83,11 +84,11 @@ fn local_utc_offset_secs() -> i64 {
     *OFFSET.get_or_init(|| {
         // Zero-dependency local offset: ask the OS once and cache it.
         #[cfg(windows)]
-        let out = std::process::Command::new("powershell")
+        let out = tinyproxy_core::silent_command("powershell")
             .args(["-NoProfile", "-Command", "Get-Date -Format zzz"])
             .output();
         #[cfg(not(windows))]
-        let out = std::process::Command::new("date").arg("+%z").output();
+        let out = tinyproxy_core::silent_command("date").arg("+%z").output();
         let Ok(out) = out else { return 0 };
         let text = String::from_utf8_lossy(&out.stdout);
         let text = text.trim().replace(':', "");

@@ -3,7 +3,6 @@
 
 use std::net::IpAddr;
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -53,7 +52,7 @@ impl IpRegionInfo {
 /// locally. When `proxy_port` is `Some(port)`, routes the request
 /// through `http://127.0.0.1:<port>` so it reflects the active node.
 pub fn check_ip_region(data_dir: &Path, proxy_port: Option<u16>) -> Result<IpRegionInfo, String> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = crate::silent_command("curl");
     cmd.args(["-fsSL", "--max-time", "8", "-A", "TinyProxy/0.1"]);
     if let Some(port) = proxy_port {
         cmd.args(["-x", &format!("http://127.0.0.1:{port}")]);

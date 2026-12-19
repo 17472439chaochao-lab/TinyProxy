@@ -6,7 +6,9 @@
 
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::sync::mpsc::Sender;
 
 pub fn core_binary_name() -> &'static str {
@@ -133,7 +135,7 @@ impl CoreProcess {
         log_tx: Option<Sender<String>>,
     ) -> io::Result<()> {
         self.stop();
-        let check = Command::new(binary)
+        let check = crate::silent_command(binary)
             .args(["check", "-c"])
             .arg(config_path)
             .current_dir(work_dir)
@@ -155,7 +157,7 @@ impl CoreProcess {
             }
         }
 
-        let mut child = Command::new(binary)
+        let mut child = crate::silent_command(binary)
             .args(["run", "-c"])
             .arg(config_path)
             .current_dir(work_dir)
