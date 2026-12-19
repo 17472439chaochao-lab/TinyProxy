@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+.DS_Store
+# sing-box core binary is downloaded separately (GPL-3.0), never committed
+core/
+sing-box
+sing-box.exe
+*.srs
+# local runtime state
+*.log
+config.json
+subscriptions.json
+# binary icons are generated from assets/*.b64 (scripts/gen-icons.py)
+assets/*.png
+assets/*.ico
+assets/*.icns
+assets/*.rgba

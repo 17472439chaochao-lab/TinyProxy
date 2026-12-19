@@ -1,0 +1,91 @@
+import { Button, CheckBox, LineEdit, ListView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+export struct NodeRow {
+    name: string,
+    detail: string,
+}
+
+export component MainWindow inherits Window {
+    title: "TinyProxy";
+    in-out property <image> window-icon;
+    icon: root.window-icon;
+    preferred-width: 860px;
+    preferred-height: 560px;
+
+    in-out property <string> subscription-url;
+    in-out property <[NodeRow]> nodes;
+    in-out property <int> selected-node: -1;
+    in-out property <bool> running: false;
+    in-out property <bool> system-proxy: true;
+    in-out property <bool> tun-mode: false;
+    in-out property <string> status: "未启动";
+
+    callback import-subscription(string);
+    callback toggle-running(bool);
+    callback select-node(int);
+
+    VerticalBox {
+        HorizontalBox {
+            LineEdit {
+                placeholder-text: "粘贴通用订阅链接（或直接粘贴订阅内容）";
+                text <=> root.subscription-url;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "导入订阅";
+                clicked => { root.import-subscription(root.subscription-url); }
+            }
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for node[index] in root.nodes: Rectangle {
+                height: 36px;
+                background: index == root.selected-node ? #2d6cdf33 : transparent;
+                border-radius: 6px;
+                HorizontalBox {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: node.name;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: node.detail;
+                        vertical-alignment: center;
+                        color: #888;
+                    }
+                }
+                TouchArea {
+                    clicked => {
+                        root.selected-node = index;
+                        root.select-node(index);
+                    }
+                }
+            }
+        }
+
+        HorizontalBox {
+            CheckBox {
+                text: "系统代理";
+                checked <=> root.system-proxy;
+            }
+            CheckBox {
+                text: "TUN 模式（需管理员权限）";
+                checked <=> root.tun-mode;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.status;
+                vertical-alignment: center;
+                color: #888;
+            }
+            Button {
+                text: root.running ? "停止" : "启动";
+                primary: true;
+                clicked => { root.toggle-running(!root.running); }
+            }
+        }
+    }
+}
