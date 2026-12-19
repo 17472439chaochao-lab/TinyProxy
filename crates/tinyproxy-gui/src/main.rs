@@ -1,32 +1,136 @@
 //! TinyProxy desktop entry point (Slint UI over tinyproxy-core).
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use slint::{ModelRc, SharedString, VecModel};
-use tinyproxy_core::config::{generate_config, Settings};
-use tinyproxy_core::core_proc::{find_core_binary, CoreProcess};
-use tinyproxy_core::node::Node;
-use tinyproxy_core::subscription::parse_subscription;
+use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, VecModel};
+use tinyproxy_core::config::{generate_config, load_settings, save_settings, Mode, Settings};
+use tinyproxy_core::core_download::{download_core, format_bytes, DownloadProgress};
+use tinyproxy_core::core_proc::{cleanup_stale_core, find_core_binary, CoreProcess};
+use tinyproxy_core::ip_info::{lookup_host_region, IpRegionInfo};
+use tinyproxy_core::latency::measure_tcp_latency;
+use tinyproxy_core::node::{
+    load_nodes, load_subscriptions, save_nodes, save_subscriptions, Node, SubscriptionSource,
+    LOCAL_GROUP,
+};
+use tinyproxy_core::subscription::{
+    fetch_subscription, parse_subscription, subscription_group_name,
+};
 use tinyproxy_core::sysproxy::set_system_proxy;
 
+mod dock_icon;
 mod icon_data;
 mod tray;
 
 slint::include_modules!();
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatencyState {
+    Untested,
+    Testing,
+    Ok(u64),
+    Timeout,
+}
+
+impl LatencyState {
+    fn to_display(self) -> (String, i32) {
+        match self {
+            LatencyState::Untested => ("--".to_string(), 0),
+            LatencyState::Testing => ("测速中...".to_string(), 1),
+            LatencyState::Ok(ms) if ms < 150 => (format!("{ms} ms"), 2),
+            LatencyState::Ok(ms) if ms <= 400 => (format!("{ms} ms"), 3),
+            LatencyState::Ok(ms) => (format!("{ms} ms"), 4),
+            LatencyState::Timeout => ("超时".to_string(), 4),
+        }
+    }
+}
+
+const ALL_GROUP: &str = "全部";
+const MAX_LOG_LINES: usize = 500;
+
 struct AppState {
     nodes: Vec<Node>,
+    latencies: Vec<LatencyState>,
+    subscriptions: Vec<SubscriptionSource>,
+    active_group: String,
     settings: Settings,
     core: CoreProcess,
     data_dir: PathBuf,
+    list_generation: u64,
+    logs: VecDeque<String>,
+    download_cancel: Option<Arc<AtomicBool>>,
+    start_after_download: bool,
+}
+
+fn format_log_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Use local offset +8h? Better keep UTC-independent HH:MM:SS from libc/local
+    // or simple unix day modulo so we stay zero-dependency.
+    let s = secs % 86400;
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    let sec = s % 60;
+    format!("{h:02}:{m:02}:{sec:02}")
+}
+
+fn append_log(ui: Option<&MainWindow>, state: &mut AppState, msg: impl AsRef<str>) {
+    let line = format!("[{}] {}", format_log_timestamp(), msg.as_ref().trim_end());
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.data_dir.join("tinyproxy.log"))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+    state.logs.push_back(line);
+    while state.logs.len() > MAX_LOG_LINES {
+        state.logs.pop_front();
+    }
+    if let Some(ui) = ui {
+        if ui.get_show_logs() {
+            ui.set_log_text(format_logs(&state.logs).into());
+        }
+    }
+}
+
+fn format_logs(logs: &VecDeque<String>) -> String {
+    // Newest entries first so live updates remain visible at the top without
+    // fighting Slint TextEdit resetting scroll position on text replacement.
+    logs.iter().rev().cloned().collect::<Vec<_>>().join("\n")
+}
+
+fn latency_from_node(node: &Node) -> LatencyState {
+    if let Some(ms) = node.last_latency_ms {
+        LatencyState::Ok(ms)
+    } else if node.last_latency_failed {
+        LatencyState::Timeout
+    } else {
+        LatencyState::Untested
+    }
+}
+
+enum FetchResult {
+    Ok {
+        url: String,
+        clear_input: bool,
+        nodes: Vec<Node>,
+        skipped: usize,
+    },
+    Err {
+        error: String,
+    },
 }
 
 fn data_dir() -> PathBuf {
-    // TODO: use platform config dirs (~/Library/Application Support on macOS,
-    // %APPDATA% on Windows, ~/.config on Linux). For the skeleton, keep
-    // state next to the working directory under .tinyproxy/.
     let dir = std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join(".tinyproxy");
@@ -34,16 +138,107 @@ fn data_dir() -> PathBuf {
     dir
 }
 
+fn is_subscription_group(state: &AppState, group: &str) -> bool {
+    state.subscriptions.iter().any(|sub| sub.name == group)
+}
+
+fn remove_group_nodes(state: &mut AppState, group: &str) {
+    let old_nodes = std::mem::take(&mut state.nodes);
+    let old_latencies = std::mem::take(&mut state.latencies);
+    let mut keep_nodes = Vec::with_capacity(old_nodes.len());
+    let mut keep_latencies = Vec::with_capacity(old_latencies.len());
+    for (i, node) in old_nodes.into_iter().enumerate() {
+        let lat = old_latencies
+            .get(i)
+            .copied()
+            .unwrap_or(LatencyState::Untested);
+        if node.group != group {
+            keep_nodes.push(node);
+            keep_latencies.push(lat);
+        }
+    }
+    state.nodes = keep_nodes;
+    state.latencies = keep_latencies;
+}
+
 fn refresh_node_list(ui: &MainWindow, state: &AppState) {
+    let mut group_order: Vec<(String, bool)> = Vec::new();
+    let local_count = state.nodes.iter().filter(|n| n.group == LOCAL_GROUP).count();
+    if local_count > 0 || state.subscriptions.is_empty() {
+        group_order.push((LOCAL_GROUP.to_string(), false));
+    }
+    for sub in &state.subscriptions {
+        if !group_order.iter().any(|(name, _)| name == &sub.name) {
+            group_order.push((sub.name.clone(), true));
+        }
+    }
+    for node in &state.nodes {
+        if !group_order.iter().any(|(name, _)| name == &node.group) {
+            group_order.push((node.group.clone(), false));
+        }
+    }
+
+    let mut chips = Vec::with_capacity(group_order.len() + 1);
+    chips.push(GroupChip {
+        name: SharedString::from(ALL_GROUP),
+        count: state.nodes.len() as i32,
+        is_subscription: false,
+    });
+    for (name, is_sub) in group_order {
+        let count = state.nodes.iter().filter(|n| n.group == name).count() as i32;
+        chips.push(GroupChip {
+            name: SharedString::from(name.as_str()),
+            count,
+            is_subscription: is_sub,
+        });
+    }
+    ui.set_groups(ModelRc::new(VecModel::from(chips)));
+    ui.set_active_group(SharedString::from(state.active_group.as_str()));
+    ui.set_active_group_is_subscription(is_subscription_group(state, &state.active_group));
+
     let rows: Vec<NodeRow> = state
         .nodes
         .iter()
-        .map(|n| NodeRow {
-            name: SharedString::from(n.name.as_str()),
-            detail: SharedString::from(format!("{} {}:{}", n.protocol, n.server, n.port).as_str()),
+        .enumerate()
+        .filter(|(_, n)| state.active_group == ALL_GROUP || n.group == state.active_group)
+        .map(|(i, n)| {
+            let (latency, latency_level) = state
+                .latencies
+                .get(i)
+                .copied()
+                .unwrap_or(LatencyState::Untested)
+                .to_display();
+            NodeRow {
+                node_index: i as i32,
+                name: SharedString::from(n.name.as_str()),
+                group: SharedString::from(n.group.as_str()),
+                region: SharedString::from(n.region.as_deref().unwrap_or("")),
+                detail: SharedString::from(format!("{} {}:{}", n.protocol, n.server, n.port)),
+                latency: SharedString::from(latency),
+                latency_level,
+            }
         })
         .collect();
     ui.set_nodes(ModelRc::new(VecModel::from(rows)));
+}
+
+fn sync_proxy_toggles(ui: &MainWindow, settings: &Settings) {
+    ui.set_system_proxy(settings.system_proxy);
+    ui.set_tun_mode(settings.tun_enabled);
+}
+
+fn spawn_region_lookups(
+    targets: Vec<(usize, String)>,
+    generation: u64,
+    tx: &std::sync::mpsc::Sender<(u64, usize, Result<IpRegionInfo, String>)>,
+) {
+    for (idx, server) in targets {
+        let tx_bg = tx.clone();
+        std::thread::spawn(move || {
+            let res = lookup_host_region(&server);
+            let _ = tx_bg.send((generation, idx, res));
+        });
+    }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -51,16 +246,128 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_window_icon(slint::Image::from_rgba8(
         slint::SharedPixelBuffer::clone_from_slice(icon_data::WINDOW_ICON_RGBA_128, 128, 128),
     ));
+    // macOS does not use Window.icon for the Dock; set NSApplication icon explicitly
+    // both before and shortly after the event loop starts so winit initialization
+    // cannot overwrite or skip it.
+    dock_icon::set_dock_icon();
+    slint::Timer::single_shot(Duration::from_millis(150), || {
+        dock_icon::set_dock_icon();
+    });
+
+    let dir = data_dir();
+    cleanup_stale_core(&dir);
+    let mut initial_settings = load_settings(&dir);
+    let should_auto_start = initial_settings.auto_start_proxy && initial_settings.was_running;
+    let initial_nodes = load_nodes(&dir);
+    let has_nodes = !initial_nodes.is_empty();
+    let initial_subscriptions = load_subscriptions(&dir);
+    if initial_nodes.is_empty() {
+        initial_settings.selected = 0;
+    } else if initial_settings.selected >= initial_nodes.len() {
+        initial_settings.selected = 0;
+    }
+    let initial_selected = if initial_nodes.is_empty() {
+        -1
+    } else {
+        initial_settings.selected as i32
+    };
+    let initial_latencies: Vec<LatencyState> =
+        initial_nodes.iter().map(latency_from_node).collect();
+
+    sync_proxy_toggles(&ui, &initial_settings);
+    ui.set_selected_node(initial_selected);
+
+    let (latency_tx, latency_rx) = std::sync::mpsc::channel::<(u64, usize, LatencyState)>();
+    let (fetch_tx, fetch_rx) = std::sync::mpsc::channel::<FetchResult>();
+    let (core_log_tx, core_log_rx) = std::sync::mpsc::channel::<String>();
+    let (ip_tx, ip_rx) = std::sync::mpsc::channel::<(u64, usize, Result<IpRegionInfo, String>)>();
+    let (download_tx, download_rx) = std::sync::mpsc::channel::<DownloadProgress>();
+
     let state = Rc::new(RefCell::new(AppState {
-        nodes: Vec::new(),
-        settings: Settings::default(),
+        nodes: initial_nodes,
+        latencies: initial_latencies,
+        subscriptions: initial_subscriptions,
+        active_group: ALL_GROUP.to_string(),
+        settings: initial_settings,
         core: CoreProcess::new(),
-        data_dir: data_dir(),
+        data_dir: dir,
+        list_generation: 0,
+        logs: VecDeque::new(),
+        download_cancel: None,
+        start_after_download: false,
     }));
+
+    append_log(
+        Some(&ui),
+        &mut state.borrow_mut(),
+        "TinyProxy 已启动",
+    );
+    refresh_node_list(&ui, &state.borrow());
+
+    // Auto-detect region for any persisted nodes missing a cached region.
+    {
+        let s = state.borrow();
+        let pending: Vec<(usize, String)> = s
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.region.is_none())
+            .map(|(i, n)| (i, n.server.clone()))
+            .collect();
+        spawn_region_lookups(pending, s.list_generation, &ip_tx);
+    }
+
+    // Intercept window close button: minimize to tray if enabled in settings.
+    {
+        let state = state.clone();
+        ui.window().on_close_requested(move || {
+            let mut s = state.borrow_mut();
+            if s.settings.minimize_to_tray {
+                CloseRequestResponse::HideWindow
+            } else {
+                s.core.stop();
+                let service = s.settings.network_service.clone();
+                let port = s.settings.mixed_port;
+                let _ = set_system_proxy(false, port, &service);
+                let _ = slint::quit_event_loop();
+                CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    // Import subscription (URL -> independent group via curl, pasted text -> "本地" group)
+    let spawn_fetch = {
+        let tx = fetch_tx.clone();
+        move |url: String, clear_input: bool| {
+            let tx_bg = tx.clone();
+            std::thread::spawn(move || match fetch_subscription(&url) {
+                Ok(content) => {
+                    let report = parse_subscription(&content);
+                    if report.nodes.is_empty() {
+                        let _ = tx_bg.send(FetchResult::Err {
+                            error: "订阅拉取成功，但未解析出任何可用节点".to_string(),
+                        });
+                    } else {
+                        let _ = tx_bg.send(FetchResult::Ok {
+                            url,
+                            clear_input,
+                            nodes: report.nodes,
+                            skipped: report.skipped.len(),
+                        });
+                    }
+                }
+                Err(error) => {
+                    let _ = tx_bg.send(FetchResult::Err { error });
+                }
+            });
+        }
+    };
 
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
+        let spawn_fetch = spawn_fetch.clone();
+        let ip_tx = ip_tx.clone();
         ui.on_import_subscription(move |input| {
             let ui = ui_weak.unwrap();
             let input = input.trim().to_string();
@@ -68,39 +375,151 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_status("请先粘贴订阅链接或内容".into());
                 return;
             }
-            // Skeleton: only pasted subscription content is parsed. Fetching
-            // an http(s) subscription URL comes next (needs an HTTP client
-            // decision); the parser itself is already complete.
             if input.starts_with("http://") || input.starts_with("https://") {
-                ui.set_status("订阅链接拉取尚未实现，请先粘贴订阅内容".into());
+                ui.set_status("正在拉取订阅...".into());
+                spawn_fetch(input, true);
                 return;
             }
             let report = parse_subscription(&input);
-            let mut state = state.borrow_mut();
-            state.nodes = report.nodes;
-            state.settings.selected = 0;
-            ui.set_selected_node(if state.nodes.is_empty() { -1 } else { 0 });
-            ui.set_status(
-                format!(
-                    "已导入 {} 个节点{}",
-                    state.nodes.len(),
-                    if report.skipped.is_empty() {
-                        String::new()
-                    } else {
-                        format!("，跳过 {} 行无法解析", report.skipped.len())
-                    }
-                )
-                .into(),
+            let added = report.nodes.len();
+            let mut s = state.borrow_mut();
+            let was_empty = s.nodes.is_empty();
+            let start_idx = s.nodes.len();
+            let mut new_targets = Vec::with_capacity(added);
+            for (offset, mut node) in report.nodes.into_iter().enumerate() {
+                node.group = LOCAL_GROUP.to_string();
+                new_targets.push((start_idx + offset, node.server.clone()));
+                s.nodes.push(node);
+            }
+            s.latencies
+                .extend(std::iter::repeat_n(LatencyState::Untested, added));
+            if was_empty {
+                s.settings.selected = 0;
+                ui.set_selected_node(if s.nodes.is_empty() { -1 } else { 0 });
+            }
+            s.list_generation = s.list_generation.wrapping_add(1);
+            let gen = s.list_generation;
+            let _ = save_nodes(&s.data_dir, &s.nodes);
+            let _ = save_settings(&s.data_dir, &s.settings);
+            if added > 0 {
+                ui.set_subscription_url("".into());
+                if s.active_group != ALL_GROUP && s.active_group != LOCAL_GROUP {
+                    s.active_group = LOCAL_GROUP.to_string();
+                }
+                spawn_region_lookups(new_targets, gen, &ip_tx);
+            }
+            let status_msg = format!(
+                "已导入 {added} 个节点至「{LOCAL_GROUP}」（共 {} 个）{}",
+                s.nodes.len(),
+                if report.skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!("，跳过 {} 行无法解析", report.skipped.len())
+                }
             );
-            refresh_node_list(&ui, &state);
+            append_log(Some(&ui), &mut s, &status_msg);
+            ui.set_status(status_msg.into());
+            refresh_node_list(&ui, &s);
         });
     }
 
+    // Group filter bar callbacks
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_select_group(move |group| {
+            let ui = ui_weak.unwrap();
+            let mut s = state.borrow_mut();
+            s.active_group = group.to_string();
+            refresh_node_list(&ui, &s);
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let spawn_fetch = spawn_fetch.clone();
+        ui.on_refresh_active_subscription(move || {
+            let ui = ui_weak.unwrap();
+            let url = {
+                let s = state.borrow();
+                s.subscriptions
+                    .iter()
+                    .find(|sub| sub.name == s.active_group)
+                    .map(|sub| sub.url.clone())
+            };
+            if let Some(url) = url {
+                ui.set_status("正在更新订阅...".into());
+                spawn_fetch(url, false);
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_delete_active_group(move || {
+            let ui = ui_weak.unwrap();
+            let mut s = state.borrow_mut();
+            let group = s.active_group.clone();
+            if group == ALL_GROUP || group == LOCAL_GROUP {
+                return;
+            }
+            remove_group_nodes(&mut s, &group);
+            s.subscriptions.retain(|sub| sub.name != group);
+            s.active_group = ALL_GROUP.to_string();
+            if s.nodes.is_empty() {
+                s.settings.selected = 0;
+                ui.set_selected_node(-1);
+            } else {
+                s.settings.selected = s.settings.selected.min(s.nodes.len() - 1);
+                ui.set_selected_node(s.settings.selected as i32);
+            }
+            s.list_generation = s.list_generation.wrapping_add(1);
+            let _ = save_nodes(&s.data_dir, &s.nodes);
+            let _ = save_subscriptions(&s.data_dir, &s.subscriptions);
+            let _ = save_settings(&s.data_dir, &s.settings);
+            refresh_node_list(&ui, &s);
+            ui.set_status(format!("已删除订阅分组「{group}」").into());
+        });
+    }
+
+    // Select node
     {
         let state = state.clone();
         ui.on_select_node(move |index| {
             if index >= 0 {
-                state.borrow_mut().settings.selected = index as usize;
+                let mut s = state.borrow_mut();
+                if (index as usize) < s.nodes.len() {
+                    s.settings.selected = index as usize;
+                    let _ = save_settings(&s.data_dir, &s.settings);
+                }
+            }
+        });
+    }
+
+    // Mutually exclusive system proxy / TUN toggles
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_system_proxy(move |enabled| {
+            let ui = ui_weak.unwrap();
+            let mut s = state.borrow_mut();
+            s.settings.set_system_proxy(enabled);
+            sync_proxy_toggles(&ui, &s.settings);
+            let _ = save_settings(&s.data_dir, &s.settings);
+            if s.core.is_running() {
+                let service = s.settings.network_service.clone();
+                let port = s.settings.mixed_port;
+                let _ = set_system_proxy(enabled, port, &service);
+                ui.set_status(
+                    if enabled {
+                        "已切换为系统代理（TUN 已关闭）"
+                    } else {
+                        "已关闭系统代理"
+                    }
+                    .into(),
+                );
             }
         });
     }
@@ -108,81 +527,852 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
-        ui.on_toggle_running(move |start| {
+        ui.on_toggle_tun_mode(move |enabled| {
             let ui = ui_weak.unwrap();
-            let mut state = state.borrow_mut();
-            if !start {
-                state.core.stop();
-                let _ = set_system_proxy(false, state.settings.mixed_port, "Wi-Fi");
-                ui.set_running(false);
-                ui.set_status("已停止".into());
-                return;
-            }
-            if state.nodes.is_empty() {
-                ui.set_status("还没有节点，先导入订阅".into());
-                return;
-            }
-            state.settings.tun_enabled = ui.get_tun_mode();
-            let config = generate_config(&state.nodes, &state.settings);
-            let config_path = state.data_dir.join("config.json");
-            if let Err(e) = std::fs::write(
-                &config_path,
-                serde_json::to_string_pretty(&config).unwrap_or_default(),
-            ) {
-                ui.set_status(format!("写入配置失败：{e}").into());
-                return;
-            }
-            let Some(binary) = find_core_binary(&state.data_dir) else {
-                ui.set_status(
-                    "未找到 sing-box 内核：请把 sing-box 放到程序目录或 .tinyproxy/core/ 下".into(),
-                );
-                return;
-            };
-            let data_dir = state.data_dir.clone();
-            match state.core.start(&binary, &config_path, &data_dir) {
-                Ok(()) => {
-                    if ui.get_system_proxy() {
-                        if let Err(e) = set_system_proxy(true, state.settings.mixed_port, "Wi-Fi") {
-                            ui.set_status(format!("内核已启动，系统代理设置失败：{e}").into());
-                            ui.set_running(true);
-                            return;
-                        }
-                    }
-                    ui.set_running(true);
-                    ui.set_status(
-                        format!(
-                            "运行中：{}（127.0.0.1:{}）",
-                            state.nodes[state.settings.selected].name, state.settings.mixed_port
-                        )
-                        .into(),
-                    );
+            let mut s = state.borrow_mut();
+            s.settings.set_tun_enabled(enabled);
+            sync_proxy_toggles(&ui, &s.settings);
+            let _ = save_settings(&s.data_dir, &s.settings);
+            if s.core.is_running() {
+                if enabled {
+                    let service = s.settings.network_service.clone();
+                    let port = s.settings.mixed_port;
+                    let _ = set_system_proxy(false, port, &service);
+                    ui.set_status("已选择 TUN 模式（系统代理已关闭，重启核心后生效）".into());
+                } else {
+                    ui.set_status("已关闭 TUN 模式（重启核心后生效）".into());
                 }
-                Err(e) => ui.set_status(format!("内核启动失败：{e}").into()),
             }
         });
     }
 
-    // System tray: keep it alive for the whole run and poll menu clicks.
+    // Latency tests (single & all)
+    let start_latency_tests = {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let tx = latency_tx.clone();
+        move |indices: Vec<usize>| {
+            let (targets, generation) = {
+                let mut s = state.borrow_mut();
+                let mut targets = Vec::new();
+                for idx in indices {
+                    if let Some((server, port)) =
+                        s.nodes.get(idx).map(|n| (n.server.clone(), n.port))
+                    {
+                        if let Some(slot) = s.latencies.get_mut(idx) {
+                            *slot = LatencyState::Testing;
+                        }
+                        targets.push((idx, server, port));
+                    }
+                }
+                if let Some(ui) = ui_weak.upgrade() {
+                    refresh_node_list(&ui, &s);
+                    if !targets.is_empty() {
+                        ui.set_status(format!("正在测试 {} 个节点延迟...", targets.len()).into());
+                    } else {
+                        ui.set_status("暂无可测试的节点".into());
+                    }
+                }
+                (targets, s.list_generation)
+            };
+
+            for (idx, server, port) in targets {
+                let tx_bg = tx.clone();
+                std::thread::spawn(move || {
+                    let result = measure_tcp_latency(&server, port, Duration::from_secs(3));
+                    let next = match result {
+                        Some(ms) => LatencyState::Ok(ms),
+                        None => LatencyState::Timeout,
+                    };
+                    let _ = tx_bg.send((generation, idx, next));
+                });
+            }
+        }
+    };
+
+    {
+        let start = start_latency_tests.clone();
+        ui.on_test_node_latency(move |index| {
+            if index >= 0 {
+                start(vec![index as usize]);
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        let start = start_latency_tests.clone();
+        ui.on_test_all_latency(move || {
+            let indices: Vec<usize> = {
+                let s = state.borrow();
+                s.nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| s.active_group == ALL_GROUP || n.group == s.active_group)
+                    .map(|(i, _)| i)
+                    .collect()
+            };
+            start(indices);
+        });
+    }
+
+    // Logs dialog
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_open_logs(move || {
+            let ui = ui_weak.unwrap();
+            let s = state.borrow();
+            ui.set_log_text(format_logs(&s.logs).into());
+            ui.set_show_logs(true);
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_clear_logs(move || {
+            let ui = ui_weak.unwrap();
+            let mut s = state.borrow_mut();
+            s.logs.clear();
+            let _ = std::fs::write(s.data_dir.join("tinyproxy.log"), "");
+            ui.set_log_text("".into());
+        });
+    }
+
+    // Helper to trigger background core download with progress dialog
+    let begin_core_download = {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let download_tx = download_tx.clone();
+        move |auto_start: bool| {
+            let Some(ui) = ui_weak.upgrade() else {
+                return;
+            };
+            {
+                let mut s = state.borrow_mut();
+                if s.download_cancel.is_some() {
+                    if auto_start {
+                        s.start_after_download = true;
+                    }
+                    ui.set_show_core_download(true);
+                    return;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                s.download_cancel = Some(cancel.clone());
+                s.start_after_download = auto_start;
+                let dir = s.data_dir.clone();
+                append_log(Some(&ui), &mut s, "开始自动下载 sing-box 内核...");
+                let tx_bg = download_tx.clone();
+                std::thread::spawn(move || download_core(dir, cancel, tx_bg));
+            }
+            ui.set_core_download_stage("正在准备下载 sing-box 内核...".into());
+            ui.set_core_download_progress(0.0);
+            ui.set_core_download_detail("".into());
+            ui.set_show_core_download(true);
+        }
+    };
+
+    {
+        let begin = begin_core_download.clone();
+        ui.on_redownload_core(move || {
+            begin(false);
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_cancel_core_download(move || {
+            let mut s = state.borrow_mut();
+            if let Some(cancel) = s.download_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            s.start_after_download = false;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_show_core_download(false);
+                ui.set_status("已取消内核下载".into());
+                append_log(Some(&ui), &mut s, "已取消内核下载");
+            }
+        });
+    }
+
+    // Settings dialog
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_open_settings(move || {
+            let ui = ui_weak.unwrap();
+            let s = state.borrow();
+            ui.set_draft_minimize_to_tray(s.settings.minimize_to_tray);
+            ui.set_draft_auto_start_proxy(s.settings.auto_start_proxy);
+            ui.set_draft_mixed_port(s.settings.mixed_port.to_string().into());
+            ui.set_draft_api_port(s.settings.api_port.to_string().into());
+            ui.set_draft_mode_index(s.settings.mode.as_index());
+            ui.set_draft_network_service(s.settings.network_service.as_str().into());
+            let core_label = match find_core_binary(&s.data_dir) {
+                Some(path) => {
+                    let size = std::fs::metadata(&path)
+                        .map(|m| format_bytes(m.len()))
+                        .unwrap_or_else(|_| "未知大小".to_string());
+                    format!("已安装（{size}）")
+                }
+                None => "未安装（启动时自动下载）".to_string(),
+            };
+            ui.set_core_status_text(core_label.into());
+            ui.set_settings_error("".into());
+            ui.set_show_settings(true);
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_save_settings(move || {
+            let ui = ui_weak.unwrap();
+            let Ok(mixed_port) = ui.get_draft_mixed_port().trim().parse::<u16>() else {
+                ui.set_settings_error("混合代理端口必须是 1~65535 的数字".into());
+                return;
+            };
+            let Ok(api_port) = ui.get_draft_api_port().trim().parse::<u16>() else {
+                ui.set_settings_error("Clash API 端口必须是 1~65535 的数字".into());
+                return;
+            };
+            if mixed_port == 0 || api_port == 0 {
+                ui.set_settings_error("端口号不能为 0".into());
+                return;
+            }
+            if mixed_port == api_port {
+                ui.set_settings_error("混合代理端口和 API 端口不能相同".into());
+                return;
+            }
+            let service = ui.get_draft_network_service().trim().to_string();
+            if service.is_empty() {
+                ui.set_settings_error("网络服务名不能为空（如 Wi-Fi）".into());
+                return;
+            }
+
+            let mut s = state.borrow_mut();
+            s.settings.minimize_to_tray = ui.get_draft_minimize_to_tray();
+            s.settings.auto_start_proxy = ui.get_draft_auto_start_proxy();
+            s.settings.mixed_port = mixed_port;
+            s.settings.api_port = api_port;
+            s.settings.mode = Mode::from_index(ui.get_draft_mode_index());
+            s.settings.network_service = service;
+            s.settings.normalize();
+
+            if let Err(e) = save_settings(&s.data_dir, &s.settings) {
+                ui.set_settings_error(format!("保存设置失败：{e}").into());
+                return;
+            }
+            ui.set_settings_error("".into());
+            ui.set_show_settings(false);
+            ui.set_status("设置已保存".into());
+        });
+    }
+
+    // Node viewer / editor dialog
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_open_node_editor(move |index| {
+            let ui = ui_weak.unwrap();
+            if index < 0 {
+                return;
+            }
+            let s = state.borrow();
+            let Some(node) = s.nodes.get(index as usize) else {
+                return;
+            };
+            ui.set_editing_node_index(index);
+            ui.set_draft_node_name(node.name.as_str().into());
+            ui.set_draft_node_group(node.group.as_str().into());
+            ui.set_draft_node_protocol(node.protocol.as_str().into());
+            ui.set_draft_node_server(node.server.as_str().into());
+            ui.set_draft_node_port(node.port.to_string().into());
+            ui.set_draft_node_json(
+                serde_json::to_string_pretty(&node.outbound)
+                    .unwrap_or_default()
+                    .into(),
+            );
+            ui.set_node_editor_error("".into());
+            ui.set_show_node_editor(true);
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let ip_tx = ip_tx.clone();
+        ui.on_save_node_editor(move || {
+            let ui = ui_weak.unwrap();
+            let idx = ui.get_editing_node_index();
+            if idx < 0 {
+                return;
+            }
+            let name = ui.get_draft_node_name().trim().to_string();
+            let group_raw = ui.get_draft_node_group().trim().to_string();
+            let group = if group_raw.is_empty() {
+                LOCAL_GROUP.to_string()
+            } else {
+                group_raw
+            };
+            let protocol = ui.get_draft_node_protocol().trim().to_string();
+            let server = ui.get_draft_node_server().trim().to_string();
+            if name.is_empty() || server.is_empty() || protocol.is_empty() {
+                ui.set_node_editor_error("名称、协议和服务器不能为空".into());
+                return;
+            }
+            let Ok(port) = ui.get_draft_node_port().trim().parse::<u16>() else {
+                ui.set_node_editor_error("端口必须是 1~65535 的数字".into());
+                return;
+            };
+            if port == 0 {
+                ui.set_node_editor_error("端口不能为 0".into());
+                return;
+            }
+            let raw_json = ui.get_draft_node_json().to_string();
+            let outbound = match serde_json::from_str::<serde_json::Value>(&raw_json) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    ui.set_node_editor_error("出站配置 JSON 必须是一个对象（{ ... }）".into());
+                    return;
+                }
+                Err(e) => {
+                    ui.set_node_editor_error(format!("JSON 解析失败：{e}").into());
+                    return;
+                }
+            };
+
+            let mut s = state.borrow_mut();
+            let idx_usize = idx as usize;
+            let Some(node) = s.nodes.get_mut(idx_usize) else {
+                return;
+            };
+            node.name = name;
+            node.group = group;
+            node.protocol = protocol;
+            let server_changed = node.server != server;
+            if server_changed {
+                node.region = None;
+            }
+            node.server = server.clone();
+            node.port = port;
+            node.last_latency_ms = None;
+            node.last_latency_failed = false;
+            node.outbound = outbound;
+            node.sync_fields_to_outbound();
+            let edited_name = node.name.clone();
+
+            if let Some(slot) = s.latencies.get_mut(idx_usize) {
+                *slot = LatencyState::Untested;
+            }
+            s.list_generation = s.list_generation.wrapping_add(1);
+            let gen = s.list_generation;
+            let _ = save_nodes(&s.data_dir, &s.nodes);
+            if server_changed {
+                spawn_region_lookups(vec![(idx_usize, server)], gen, &ip_tx);
+            }
+            append_log(Some(&ui), &mut s, format!("已保存节点编辑：{edited_name}"));
+            refresh_node_list(&ui, &s);
+            ui.set_node_editor_error("".into());
+            ui.set_show_node_editor(false);
+            ui.set_status("节点已保存".into());
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_delete_editing_node(move || {
+            let ui = ui_weak.unwrap();
+            let idx = ui.get_editing_node_index();
+            if idx < 0 {
+                return;
+            }
+            let mut s = state.borrow_mut();
+            let idx_usize = idx as usize;
+            if idx_usize >= s.nodes.len() {
+                return;
+            }
+            s.nodes.remove(idx_usize);
+            if idx_usize < s.latencies.len() {
+                s.latencies.remove(idx_usize);
+            }
+            if s.nodes.is_empty() {
+                s.settings.selected = 0;
+                ui.set_selected_node(-1);
+            } else {
+                s.settings.selected = s.settings.selected.min(s.nodes.len() - 1);
+                ui.set_selected_node(s.settings.selected as i32);
+            }
+            s.list_generation = s.list_generation.wrapping_add(1);
+            let _ = save_nodes(&s.data_dir, &s.nodes);
+            let _ = save_settings(&s.data_dir, &s.settings);
+            refresh_node_list(&ui, &s);
+            ui.set_node_editor_error("".into());
+            ui.set_show_node_editor(false);
+            ui.set_status("已删除节点".into());
+        });
+    }
+
+    // Start / Stop core
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        let core_log_tx = core_log_tx.clone();
+        let begin_core_download = begin_core_download.clone();
+        ui.on_toggle_running(move |start| {
+            let ui = ui_weak.unwrap();
+            let mut need_download = false;
+            {
+                let mut s = state.borrow_mut();
+                let service = s.settings.network_service.clone();
+                if !start {
+                    s.core.stop();
+                    s.settings.was_running = false;
+                    let _ = save_settings(&s.data_dir, &s.settings);
+                    let _ = set_system_proxy(false, s.settings.mixed_port, &service);
+                    ui.set_running(false);
+                    append_log(Some(&ui), &mut s, "代理已停止");
+                    ui.set_status("已停止".into());
+                    return;
+                }
+                if s.nodes.is_empty() {
+                    ui.set_status("还没有节点，先导入订阅".into());
+                    return;
+                }
+                s.settings.normalize();
+                sync_proxy_toggles(&ui, &s.settings);
+                let config = generate_config(&s.nodes, &s.settings);
+                let config_path = s.data_dir.join("config.json");
+                if let Err(e) = std::fs::write(
+                    &config_path,
+                    serde_json::to_string_pretty(&config).unwrap_or_default(),
+                ) {
+                    let msg = format!("写入配置失败：{e}");
+                    append_log(Some(&ui), &mut s, &msg);
+                    ui.set_status(msg.into());
+                    return;
+                }
+                let binary = match find_core_binary(&s.data_dir) {
+                    Some(b) => Some(b),
+                    None => {
+                        need_download = true;
+                        let msg = "未找到 sing-box 内核，正在自动下载...";
+                        append_log(Some(&ui), &mut s, msg);
+                        ui.set_status(msg.into());
+                        None
+                    }
+                };
+                if let Some(binary) = binary {
+                    let work_dir = s.data_dir.clone();
+                    let privileged = s.settings.tun_enabled;
+                    if privileged {
+                        append_log(
+                            Some(&ui),
+                            &mut s,
+                            "TUN 模式需要管理员权限，正在请求系统授权...",
+                        );
+                    }
+                    match s.core.start_with_mode(
+                        &binary,
+                        &config_path,
+                        &work_dir,
+                        privileged,
+                        core_log_tx.clone(),
+                    ) {
+                        Ok(()) => {
+                            if s.settings.system_proxy {
+                                if let Err(e) =
+                                    set_system_proxy(true, s.settings.mixed_port, &service)
+                                {
+                                    let msg = format!("内核已启动，系统代理设置失败：{e}");
+                                    append_log(Some(&ui), &mut s, &msg);
+                                    ui.set_status(msg.into());
+                                    ui.set_running(true);
+                                    return;
+                                }
+                            } else {
+                                let _ = set_system_proxy(false, s.settings.mixed_port, &service);
+                            }
+                            ui.set_running(true);
+                            s.settings.was_running = true;
+                            let _ = save_settings(&s.data_dir, &s.settings);
+                            let mode_label = if s.settings.tun_enabled {
+                                "TUN 模式"
+                            } else if s.settings.system_proxy {
+                                "系统代理"
+                            } else {
+                                "仅本地监听"
+                            };
+                            let node_idx = s.settings.selected.min(s.nodes.len() - 1);
+                            let msg = format!(
+                                "运行中（{mode_label}）：{}（127.0.0.1:{}）",
+                                s.nodes[node_idx].name, s.settings.mixed_port
+                            );
+                            append_log(Some(&ui), &mut s, &msg);
+                            ui.set_status(msg.into());
+                        }
+                        Err(e) => {
+                            let msg = format!("内核启动失败：{e}");
+                            append_log(Some(&ui), &mut s, &msg);
+                            ui.set_status(msg.into());
+                        }
+                    }
+                }
+            }
+            if need_download {
+                begin_core_download(true);
+            }
+        });
+    }
+
+    // System tray + async latency results polling timer
     let tray = tray::Tray::new();
     let timer = slint::Timer::default();
-    if let Some(tray) = tray {
+    {
+        let state = state.clone();
         let ui_weak = ui.as_weak();
         timer.start(
             slint::TimerMode::Repeated,
-            std::time::Duration::from_millis(200),
-            move || match tray.poll() {
-                Some(tray::TrayAction::Show) => {
-                    if let Some(ui) = ui_weak.upgrade() {
-                        let _ = ui.show();
+            Duration::from_millis(120),
+            move || {
+                // Drain core download progress updates
+                while let Ok(progress) = download_rx.try_recv() {
+                    let ui_opt = ui_weak.upgrade();
+                    match progress {
+                        DownloadProgress::Stage(stage) => {
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_core_download_stage(stage.into());
+                                ui.set_core_download_detail("".into());
+                            }
+                        }
+                        DownloadProgress::Progress {
+                            stage,
+                            downloaded,
+                            total,
+                        } => {
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_core_download_stage(stage.into());
+                                if total > 0 {
+                                    let ratio = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                                    ui.set_core_download_progress(ratio);
+                                    ui.set_core_download_detail(
+                                        format!(
+                                            "{} / {}",
+                                            format_bytes(downloaded),
+                                            format_bytes(total)
+                                        )
+                                        .into(),
+                                    );
+                                } else {
+                                    ui.set_core_download_detail(format_bytes(downloaded).into());
+                                }
+                            }
+                        }
+                        DownloadProgress::Done(path) => {
+                            let auto_start = {
+                                let mut s = state.borrow_mut();
+                                s.download_cancel = None;
+                                let start = s.start_after_download;
+                                s.start_after_download = false;
+                                append_log(
+                                    ui_opt.as_ref(),
+                                    &mut s,
+                                    format!("sing-box 内核已安装：{}", path.display()),
+                                );
+                                start
+                            };
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_core_download_progress(1.0);
+                                ui.set_show_core_download(false);
+                                ui.set_status("sing-box 内核下载完成".into());
+                                if auto_start {
+                                    ui.invoke_toggle_running(true);
+                                }
+                            }
+                        }
+                        DownloadProgress::Cancelled => {
+                            let mut s = state.borrow_mut();
+                            s.download_cancel = None;
+                            s.start_after_download = false;
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_show_core_download(false);
+                            }
+                        }
+                        DownloadProgress::Failed(err) => {
+                            let mut s = state.borrow_mut();
+                            s.download_cancel = None;
+                            s.start_after_download = false;
+                            append_log(ui_opt.as_ref(), &mut s, &err);
+                            if let Some(ui) = ui_opt.as_ref() {
+                                ui.set_show_core_download(false);
+                                ui.set_status(err.into());
+                            }
+                        }
                     }
                 }
-                Some(tray::TrayAction::Quit) => {
-                    let _ = slint::quit_event_loop();
+
+                // Drain completed proxy node IP region checks
+                {
+                    let mut s = state.borrow_mut();
+                    let ui_opt = ui_weak.upgrade();
+                    let mut region_updated = false;
+                    while let Ok((gen, idx, res)) = ip_rx.try_recv() {
+                        if gen != s.list_generation {
+                            continue;
+                        }
+                        match res {
+                            Ok(info) => {
+                                let label = info.region_short();
+                                let mut log_msg = None;
+                                if let Some(node) = s.nodes.get_mut(idx) {
+                                    node.region = Some(label.clone());
+                                    log_msg = Some(format!(
+                                        "节点地区 {}（{}）：{}（{label}）",
+                                        node.name, node.server, info.ip
+                                    ));
+                                    region_updated = true;
+                                }
+                                if let Some(msg) = log_msg {
+                                    append_log(ui_opt.as_ref(), &mut s, &msg);
+                                }
+                            }
+                            Err(err) => {
+                                let node_name = s
+                                    .nodes
+                                    .get(idx)
+                                    .map(|n| n.name.clone())
+                                    .unwrap_or_default();
+                                append_log(
+                                    ui_opt.as_ref(),
+                                    &mut s,
+                                    format!("节点地区 {node_name}：{err}"),
+                                );
+                            }
+                        }
+                    }
+                    if region_updated {
+                        let _ = save_nodes(&s.data_dir, &s.nodes);
+                        if let Some(ui) = ui_opt.as_ref() {
+                            refresh_node_list(ui, &s);
+                            ui.set_status("节点 IP 地区检测完成".into());
+                        }
+                    }
                 }
-                None => {}
+
+                // Drain sing-box core stdout/stderr logs
+                {
+                    let mut s = state.borrow_mut();
+                    let ui_opt = ui_weak.upgrade();
+                    while let Ok(line) = core_log_rx.try_recv() {
+                        append_log(ui_opt.as_ref(), &mut s, line);
+                    }
+                }
+
+                // Drain completed subscription fetches
+                while let Ok(result) = fetch_rx.try_recv() {
+                    let mut s = state.borrow_mut();
+                    match result {
+                        FetchResult::Ok {
+                            url,
+                            clear_input,
+                            nodes,
+                            skipped,
+                        } => {
+                            let existing_name = s
+                                .subscriptions
+                                .iter()
+                                .find(|sub| sub.url == url)
+                                .map(|sub| sub.name.clone());
+                            let group_name = match existing_name {
+                                Some(name) => {
+                                    // Replace existing nodes for this subscription group.
+                                    remove_group_nodes(&mut s, &name);
+                                    name
+                                }
+                                None => {
+                                    let mut existing_names: Vec<String> =
+                                        vec![LOCAL_GROUP.to_string()];
+                                    existing_names
+                                        .extend(s.subscriptions.iter().map(|sub| sub.name.clone()));
+                                    for node in &s.nodes {
+                                        existing_names.push(node.group.clone());
+                                    }
+                                    let name = subscription_group_name(&url, &existing_names);
+                                    s.subscriptions.push(SubscriptionSource {
+                                        name: name.clone(),
+                                        url,
+                                    });
+                                    name
+                                }
+                            };
+                            let added = nodes.len();
+                            let was_empty = s.nodes.is_empty();
+                            let start_idx = s.nodes.len();
+                            let mut new_targets = Vec::with_capacity(added);
+                            for (offset, mut node) in nodes.into_iter().enumerate() {
+                                node.group = group_name.clone();
+                                new_targets.push((start_idx + offset, node.server.clone()));
+                                s.nodes.push(node);
+                            }
+                            s.latencies
+                                .extend(std::iter::repeat_n(LatencyState::Untested, added));
+                            s.active_group = group_name.clone();
+                            if was_empty {
+                                s.settings.selected = 0;
+                            } else {
+                                s.settings.selected = s.settings.selected.min(s.nodes.len() - 1);
+                            }
+                            s.list_generation = s.list_generation.wrapping_add(1);
+                            let gen = s.list_generation;
+                            let _ = save_nodes(&s.data_dir, &s.nodes);
+                            let _ = save_subscriptions(&s.data_dir, &s.subscriptions);
+                            let _ = save_settings(&s.data_dir, &s.settings);
+                            spawn_region_lookups(new_targets, gen, &ip_tx);
+                            if let Some(ui) = ui_weak.upgrade() {
+                                if clear_input {
+                                    ui.set_subscription_url("".into());
+                                }
+                                ui.set_selected_node(s.settings.selected as i32);
+                                refresh_node_list(&ui, &s);
+                                let msg = format!(
+                                    "已同步订阅「{group_name}」：{added} 个节点{}",
+                                    if skipped == 0 {
+                                        String::new()
+                                    } else {
+                                        format!("，跳过 {skipped} 行无法解析")
+                                    }
+                                );
+                                append_log(Some(&ui), &mut s, &msg);
+                                ui.set_status(msg.into());
+                            }
+                        }
+                        FetchResult::Err { error } => {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                append_log(Some(&ui), &mut s, &error);
+                                ui.set_status(error.into());
+                            }
+                        }
+                    }
+                }
+
+                // Drain completed latency measurements
+                let mut updated = false;
+                {
+                    let mut s = state.borrow_mut();
+                    let ui_opt = ui_weak.upgrade();
+                    while let Ok((gen, idx, latency)) = latency_rx.try_recv() {
+                        if gen == s.list_generation {
+                            if let Some(slot) = s.latencies.get_mut(idx) {
+                                *slot = latency;
+                                updated = true;
+                            }
+                            let mut log_msg = None;
+                            if let Some(node) = s.nodes.get_mut(idx) {
+                                match latency {
+                                    LatencyState::Ok(ms) => {
+                                        node.last_latency_ms = Some(ms);
+                                        node.last_latency_failed = false;
+                                        log_msg = Some(format!("测速 {}：{ms} ms", node.name));
+                                    }
+                                    LatencyState::Timeout => {
+                                        node.last_latency_ms = None;
+                                        node.last_latency_failed = true;
+                                        log_msg = Some(format!("测速 {}：超时", node.name));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(msg) = log_msg {
+                                append_log(ui_opt.as_ref(), &mut s, msg);
+                            }
+                        }
+                    }
+                    if updated {
+                        let _ = save_nodes(&s.data_dir, &s.nodes);
+                        let remaining_testing = s
+                            .latencies
+                            .iter()
+                            .filter(|l| **l == LatencyState::Testing)
+                            .count();
+                        if let Some(ui) = ui_opt.as_ref() {
+                            refresh_node_list(ui, &s);
+                            if remaining_testing == 0 {
+                                ui.set_status("延迟测试完成".into());
+                            }
+                        }
+                    }
+                }
+
+                // Detect unexpected core exit so UI never stays stuck on "running"
+                if let Some(ui) = ui_weak.upgrade() {
+                    if ui.get_running() {
+                        let mut s = state.borrow_mut();
+                        if !s.core.is_running() {
+                            let service = s.settings.network_service.clone();
+                            let port = s.settings.mixed_port;
+                            let _ = set_system_proxy(false, port, &service);
+                            ui.set_running(false);
+                            let msg = "内核已退出，请打开运行日志查看原因";
+                            append_log(Some(&ui), &mut s, msg);
+                            ui.set_status(msg.into());
+                        }
+                    }
+                }
+
+                // Poll system tray actions
+                if let Some(tray) = tray.as_ref() {
+                    match tray.poll() {
+                        Some(tray::TrayAction::Show) => {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                let _ = ui.show();
+                            }
+                        }
+                        Some(tray::TrayAction::Quit) => {
+                            let mut s = state.borrow_mut();
+                            s.core.stop();
+                            let service = s.settings.network_service.clone();
+                            let port = s.settings.mixed_port;
+                            let _ = set_system_proxy(false, port, &service);
+                            let _ = slint::quit_event_loop();
+                        }
+                        None => {}
+                    }
+                }
             },
         );
     }
 
-    ui.run()
+    // Auto-resume proxy on launch if enabled and it was running before exit.
+    if should_auto_start && has_nodes {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        slint::Timer::single_shot(Duration::from_millis(250), move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                append_log(
+                    Some(&ui),
+                    &mut state.borrow_mut(),
+                    "检测到上次退出前代理正在运行，正在自动拉起...",
+                );
+                ui.invoke_toggle_running(true);
+            }
+        });
+    }
+
+    // Use run_event_loop_until_quit() instead of ui.run() so hiding the window
+    // to the system tray keeps the app and tray icon alive until Quit is chosen.
+    ui.show()?;
+    let res = slint::run_event_loop_until_quit();
+
+    // Always clean up sing-box and disable system proxy on exit.
+    {
+        let mut s = state.borrow_mut();
+        s.core.stop();
+        let service = s.settings.network_service.clone();
+        let port = s.settings.mixed_port;
+        let _ = set_system_proxy(false, port, &service);
+    }
+    res
 }

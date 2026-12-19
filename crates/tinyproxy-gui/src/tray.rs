@@ -28,14 +28,16 @@ mod imp {
             let quit_id = quit.id().clone();
             menu.append_items(&[&show, &quit]).ok()?;
 
-            let rgba = crate::icon_data::TRAY_ICON_RGBA_32.to_vec();
-            let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
+            let rgba = crate::icon_data::TRAY_ICON_RGBA_64.to_vec();
+            let icon = Icon::from_rgba(rgba, 64, 64).ok()?;
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
                 .with_tooltip("TinyProxy")
                 .with_icon(icon)
+                .with_icon_as_template(false)
                 .build()
                 .ok()?;
+            eprintln!("tray: icon applied (64x64 color)");
             Some(Self {
                 _icon: tray,
                 show_id,

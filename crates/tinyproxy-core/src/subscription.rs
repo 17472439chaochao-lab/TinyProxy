@@ -7,8 +7,67 @@
 use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::process::Command;
 
 use crate::node::Node;
+
+/// Fetch subscription content over HTTP(S) using the system `curl` binary.
+///
+/// `curl` is preinstalled on macOS, most Linux distributions, and Windows 10+,
+/// keeping dependencies minimal while inheriting OS TLS certificates and
+/// redirect handling.
+pub fn fetch_subscription(url: &str) -> Result<String, String> {
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("订阅链接必须以 http:// 或 https:// 开头".to_string());
+    }
+    let output = Command::new("curl")
+        .args(["-fsSL", "--max-time", "20", "-A", "TinyProxy/0.1", url])
+        .output()
+        .map_err(|e| format!("调用 curl 失败：{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("拉取订阅失败（退出码 {}）", output.status)
+        } else {
+            format!("拉取订阅失败：{stderr}")
+        });
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("订阅内容不是有效的 UTF-8：{e}"))
+}
+
+/// Derive a unique group name from a subscription URL (typically its hostname).
+pub fn subscription_group_name(url: &str, existing: &[String]) -> String {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host = authority
+        .split('@')
+        .next_back()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .trim();
+    let base = if host.is_empty() { "订阅" } else { host };
+
+    if !existing.iter().any(|g| g == base) {
+        return base.to_string();
+    }
+    for n in 2..=999 {
+        let candidate = format!("{base} ({n})");
+        if !existing.iter().any(|g| g == &candidate) {
+            return candidate;
+        }
+    }
+    format!("{base}-{}", existing.len() + 1)
+}
 
 #[derive(Debug, Clone)]
 pub struct ParseReport {
@@ -485,5 +544,16 @@ mod tests {
             b64("aes-256-gcm:secret")
         );
         assert_eq!(parse_link(&link).unwrap().name, "香港 01");
+    }
+
+    #[test]
+    fn derives_unique_subscription_group_names() {
+        let mut existing = vec!["本地".to_string()];
+        let g1 = subscription_group_name("https://sub.example.com/api/v1?token=abc", &existing);
+        assert_eq!(g1, "sub.example.com");
+        existing.push(g1);
+
+        let g2 = subscription_group_name("https://sub.example.com/other", &existing);
+        assert_eq!(g2, "sub.example.com (2)");
     }
 }

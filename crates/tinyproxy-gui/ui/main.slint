@@ -1,91 +1,1130 @@
-import { Button, CheckBox, LineEdit, ListView, VerticalBox, HorizontalBox } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, TextEdit, VerticalBox, HorizontalBox } from "std-widgets.slint";
+
+component IconButton inherits Rectangle {
+    in property <string> icon-path;
+    in property <string> tooltip: "";
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    in property <bool> compact: false;
+    in property <bool> filled-icon: false;
+    callback clicked();
+    callback hover-changed(bool, string, length, length, length, length);
+
+    width: root.compact ? 25px : 30px;
+    height: root.compact ? 24px : 28px;
+    border-radius: root.compact ? 6px : 7px;
+    background: root.primary
+        ? (touch.pressed ? #0b5a54 : touch.has-hover ? #0d6962 : #0f766e)
+        : root.danger
+            ? (touch.pressed ? #dc262628 : touch.has-hover ? #dc262618 : transparent)
+            : (touch.pressed ? #88888826 : touch.has-hover ? #88888816 : #88888808);
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.danger
+        ? (touch.has-hover ? #dc262655 : #88888822)
+        : #88888828;
+
+    Path {
+        width: root.compact ? 12px : 13px;
+        height: root.compact ? 12px : 13px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon-path;
+        fill: root.filled-icon
+            ? (root.primary ? white : root.danger ? #dc2626 : Palette.foreground)
+            : transparent;
+        stroke: root.filled-icon
+            ? transparent
+            : (root.primary ? white : root.danger ? #dc2626 : Palette.foreground);
+        stroke-width: root.filled-icon ? 0px : 1.65px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            root.hover-changed(
+                self.has-hover,
+                root.tooltip,
+                root.absolute-position.x,
+                root.absolute-position.y,
+                root.width,
+                root.height
+            );
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.tooltip;
+}
+
+component ModeCheck inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    callback toggled(bool);
+
+    horizontal-stretch: 0;
+    preferred-height: 24px;
+
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+
+        Rectangle {
+            width: 15px;
+            height: 15px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.checked ? #0f766e : transparent;
+            border-width: root.checked ? 0px : 1.25px;
+            border-color: #88888866;
+
+            Text {
+                text: root.checked ? "✓" : "";
+                color: white;
+                font-size: 10px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: root.label;
+            font-size: 12px;
+            color: Palette.foreground;
+            vertical-alignment: center;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
 
 export struct NodeRow {
+    node-index: int,
     name: string,
+    group: string,
+    region: string,
     detail: string,
+    latency: string,
+    /// 0 = untested/gray, 1 = testing/blue, 2 = fast/green, 3 = medium/orange, 4 = slow/timeout/red
+    latency-level: int,
+}
+
+export struct GroupChip {
+    name: string,
+    count: int,
+    is-subscription: bool,
 }
 
 export component MainWindow inherits Window {
     title: "TinyProxy";
     in-out property <image> window-icon;
     icon: root.window-icon;
-    preferred-width: 860px;
-    preferred-height: 560px;
+    preferred-width: 960px;
+    preferred-height: 610px;
+    min-width: 760px;
+    min-height: 480px;
 
     in-out property <string> subscription-url;
+    in-out property <[GroupChip]> groups;
+    in-out property <string> active-group: "全部";
+    in-out property <bool> active-group-is-subscription: false;
     in-out property <[NodeRow]> nodes;
     in-out property <int> selected-node: -1;
     in-out property <bool> running: false;
     in-out property <bool> system-proxy: true;
     in-out property <bool> tun-mode: false;
     in-out property <string> status: "未启动";
+    in-out property <string> hover-hint: "";
+    in-out property <length> tooltip-x: 0px;
+    in-out property <length> tooltip-y: 0px;
+    in-out property <length> tooltip-w: 0px;
+    in-out property <length> tooltip-h: 0px;
+    in-out property <string> ip-info: "";
+
+    function update-tooltip(hovered: bool, text: string, x: length, y: length, w: length, h: length) {
+        if (hovered && text != "") {
+            root.hover-hint = text;
+            root.tooltip-x = x;
+            root.tooltip-y = y;
+            root.tooltip-w = w;
+            root.tooltip-h = h;
+        } else if (!hovered && root.hover-hint == text) {
+            root.hover-hint = "";
+        }
+    }
+
+    // Settings dialog state
+    in-out property <bool> show-settings: false;
+    in-out property <bool> draft-minimize-to-tray: true;
+    in-out property <bool> draft-auto-start-proxy: true;
+    in-out property <string> draft-mixed-port: "7890";
+    in-out property <string> draft-api-port: "9090";
+    in-out property <int> draft-mode-index: 0;
+    in-out property <string> draft-network-service: "Wi-Fi";
+    in-out property <string> settings-error: "";
+
+    // Node editor dialog state
+    in-out property <bool> show-node-editor: false;
+    in-out property <int> editing-node-index: -1;
+    in-out property <string> draft-node-name: "";
+    in-out property <string> draft-node-group: "";
+    in-out property <string> draft-node-protocol: "";
+    in-out property <string> draft-node-server: "";
+    in-out property <string> draft-node-port: "";
+    in-out property <string> draft-node-json: "";
+    in-out property <string> node-editor-error: "";
+
+    // Log overlay dialog state
+    in-out property <bool> show-logs: false;
+    in-out property <string> log-text: "";
+
+    // Core download progress overlay dialog state
+    in-out property <bool> show-core-download: false;
+    in-out property <string> core-download-stage: "正在准备下载...";
+    in-out property <float> core-download-progress: 0.0;
+    in-out property <string> core-download-detail: "";
+    in-out property <string> core-status-text: "检测中...";
 
     callback import-subscription(string);
+    callback select-group(string);
+    callback refresh-active-subscription();
+    callback delete-active-group();
     callback toggle-running(bool);
     callback select-node(int);
+    callback toggle-system-proxy(bool);
+    callback toggle-tun-mode(bool);
+    callback test-node-latency(int);
+    callback test-all-latency();
+    callback open-settings();
+    callback save-settings();
+    callback redownload-core();
+    callback cancel-core-download();
+    callback open-logs();
+    callback clear-logs();
+    callback open-node-editor(int);
+    callback save-node-editor();
+    callback delete-editing-node();
 
-    VerticalBox {
-        HorizontalBox {
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        // Top toolbar
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: stretch;
+            height: 30px;
+
             LineEdit {
-                placeholder-text: "粘贴通用订阅链接（或直接粘贴订阅内容）";
+                placeholder-text: "粘贴订阅链接或订阅内容";
                 text <=> root.subscription-url;
                 horizontal-stretch: 1;
             }
-            Button {
-                text: "导入订阅";
+            // Import / Add
+            IconButton {
+                tooltip: "导入订阅";
+                icon-path: "M12 5v14M5 12h14";
                 clicked => { root.import-subscription(root.subscription-url); }
+                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+            }
+            // Test latency (lightning bolt)
+            IconButton {
+                tooltip: "测试当前分组延迟";
+                icon-path: "M13 2L4 14h7l-1 8 10-12h-7l0-8z";
+                clicked => { root.test-all-latency(); }
+                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+            }
+            // Logs (document lines)
+            IconButton {
+                tooltip: "运行日志";
+                icon-path: "M7 4h10a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM9 9h6M9 13h6M9 17h4";
+                clicked => { root.open-logs(); }
+                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+            }
+            // Settings (gear)
+            IconButton {
+                tooltip: "设置";
+                icon-path: "M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6zM19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z";
+                clicked => { root.open-settings(); }
+                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
             }
         }
 
-        ListView {
-            vertical-stretch: 1;
-            for node[index] in root.nodes: Rectangle {
-                height: 36px;
-                background: index == root.selected-node ? #2d6cdf33 : transparent;
-                border-radius: 6px;
-                HorizontalBox {
-                    padding-left: 10px;
-                    padding-right: 10px;
+        // Group filter bar
+        HorizontalLayout {
+            spacing: 6px;
+            height: 28px;
+            alignment: start;
+
+            for g in root.groups: Rectangle {
+                height: 24px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 12px;
+                background: g.name == root.active-group ? #0f766e : #88888810;
+                border-width: g.name == root.active-group ? 0px : 1px;
+                border-color: #88888824;
+
+                HorizontalLayout {
+                    padding-left: 11px;
+                    padding-right: 11px;
                     Text {
-                        text: node.name;
+                        text: g.name + " · " + g.count;
+                        font-size: 11.5px;
                         vertical-alignment: center;
+                        color: g.name == root.active-group ? white : Palette.foreground;
+                    }
+                }
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.select-group(g.name); }
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            if root.active-group-is-subscription: IconButton {
+                compact: true;
+                y: (parent.height - self.height) / 2;
+                tooltip: "更新订阅";
+                icon-path: "M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5";
+                clicked => { root.refresh-active-subscription(); }
+                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+            }
+            if root.active-group-is-subscription: IconButton {
+                compact: true;
+                danger: true;
+                y: (parent.height - self.height) / 2;
+                tooltip: "删除当前订阅分组";
+                icon-path: "M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6";
+                clicked => { root.delete-active-group(); }
+                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+            }
+        }
+
+        // Node table card (aligned header + grid rows)
+        Rectangle {
+            vertical-stretch: 1;
+            border-width: 1px;
+            border-color: #8888882a;
+            border-radius: 10px;
+            background: Palette.background;
+            clip: true;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                // Table header
+                Rectangle {
+                    height: 30px;
+                    background: #8888880d;
+
+                    HorizontalLayout {
+                        padding-left: 0px;
+                        padding-right: 0px;
+                        spacing: 0px;
+
+                        Rectangle {
+                            horizontal-stretch: 2;
+                            preferred-width: 0px;
+                            min-width: 0px;
+                            clip: true;
+                            Text {
+                                x: 12px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: "节点名称";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #888888;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        Rectangle { width: 1px; background: #88888820; }
+                        Rectangle {
+                            width: 108px;
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "分组";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #888888;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        Rectangle { width: 1px; background: #88888820; }
+                        Rectangle {
+                            width: 124px;
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "国家 / 地区";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #888888;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        Rectangle { width: 1px; background: #88888820; }
+                        Rectangle {
+                            horizontal-stretch: 3;
+                            preferred-width: 0px;
+                            min-width: 0px;
+                            clip: true;
+                            Text {
+                                x: 12px;
+                                width: parent.width - 20px;
+                                height: parent.height;
+                                text: "协议 / 地址";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #888888;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        Rectangle { width: 1px; background: #88888820; }
+                        Rectangle {
+                            width: 78px;
+                            Text {
+                                width: parent.width - 12px;
+                                height: parent.height;
+                                text: "延迟";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #888888;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                            }
+                        }
+                        Rectangle { width: 1px; background: #88888820; }
+                        Rectangle {
+                            width: 72px;
+                            Text {
+                                width: parent.width;
+                                height: parent.height;
+                                text: "操作";
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: #888888;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Bottom divider under header
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        width: parent.width;
+                        background: #88888826;
+                    }
+                }
+
+                if root.nodes.length == 0: Rectangle {
+                    vertical-stretch: 1;
+                    Text {
+                        text: "暂无节点，请在上方粘贴订阅链接或内容后点击 + 导入";
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        font-size: 12.5px;
+                        color: #888888;
+                    }
+                }
+
+                if root.nodes.length > 0: ListView {
+                    vertical-stretch: 1;
+                    for node in root.nodes: Rectangle {
+                        height: 40px;
+                        background: node.node-index == root.selected-node
+                            ? #0f766e14
+                            : (row-touch.has-hover ? #8888880a : transparent);
+
+                        // Left accent bar for selected row
+                        if node.node-index == root.selected-node: Rectangle {
+                            x: 0;
+                            y: 0;
+                            width: 3px;
+                            height: parent.height;
+                            background: #0f766e;
+                        }
+
+                        row-touch := TouchArea {
+                            clicked => {
+                                root.selected-node = node.node-index;
+                                root.select-node(node.node-index);
+                            }
+                            double-clicked => {
+                                root.open-node-editor(node.node-index);
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 0px;
+                            padding-right: 0px;
+                            spacing: 0px;
+
+                            // Column 1: Node name
+                            Rectangle {
+                                horizontal-stretch: 2;
+                                preferred-width: 0px;
+                                min-width: 0px;
+                                clip: true;
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text: node.name;
+                                    font-size: 12.5px;
+                                    font-weight: node.node-index == root.selected-node ? 600 : 400;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Rectangle { width: 1px; background: #88888818; }
+
+                            // Column 2: Group
+                            Rectangle {
+                                width: 108px;
+                                clip: true;
+                                Text {
+                                    text: node.group;
+                                    font-size: 12px;
+                                    color: #666666;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    x: 6px;
+                                }
+                            }
+                            Rectangle { width: 1px; background: #88888818; }
+
+                            // Column 3: Country / Region
+                            Rectangle {
+                                width: 124px;
+                                clip: true;
+                                Text {
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    x: 6px;
+                                    text: node.region != "" ? node.region : "--";
+                                    font-size: 12px;
+                                    color: node.region != "" ? #0f766e : #aaaaaa;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Rectangle { width: 1px; background: #88888818; }
+
+                            // Column 4: Protocol / Address
+                            Rectangle {
+                                horizontal-stretch: 3;
+                                preferred-width: 0px;
+                                min-width: 0px;
+                                clip: true;
+                                Text {
+                                    x: 12px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text: node.detail;
+                                    font-size: 12px;
+                                    color: #777777;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Rectangle { width: 1px; background: #88888818; }
+
+                            // Column 5: Latency
+                            Rectangle {
+                                width: 78px;
+                                Text {
+                                    width: parent.width - 12px;
+                                    height: parent.height;
+                                    text: node.latency;
+                                    font-size: 12px;
+                                    font-weight: node.latency-level >= 2 ? 500 : 400;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                    color: node.latency-level == 2 ? #0f766e
+                                         : node.latency-level == 3 ? #d97706
+                                         : node.latency-level == 4 ? #dc2626
+                                         : node.latency-level == 1 ? #2563eb
+                                         : #999999;
+                                }
+                            }
+                            Rectangle { width: 1px; background: #88888818; }
+
+                            // Column 6: Actions
+                            HorizontalLayout {
+                                width: 72px;
+                                spacing: 6px;
+                                alignment: center;
+
+                                IconButton {
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    tooltip: "测试节点延迟";
+                                    icon-path: "M13 2L4 14h7l-1 8 10-12h-7l0-8z";
+                                    clicked => { root.test-node-latency(node.node-index); }
+                                    hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+                                }
+                                IconButton {
+                                    compact: true;
+                                    y: (parent.height - self.height) / 2;
+                                    tooltip: "查看/编辑节点";
+                                    icon-path: "M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z";
+                                    clicked => { root.open-node-editor(node.node-index); }
+                                    hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+                                }
+                            }
+                        }
+
+                        // Subtle horizontal grid line
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            x: 0;
+                            width: parent.width;
+                            background: #8888881a;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom control bar
+        HorizontalLayout {
+            spacing: 14px;
+            height: 30px;
+            alignment: stretch;
+
+            ModeCheck {
+                label: "系统代理";
+                checked: root.system-proxy;
+                toggled(next) => {
+                    root.toggle-system-proxy(next);
+                }
+            }
+            ModeCheck {
+                label: "TUN 模式";
+                checked: root.tun-mode;
+                toggled(next) => {
+                    root.toggle-tun-mode(next);
+                }
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Text {
+                text: root.status;
+                font-size: 12px;
+                vertical-alignment: center;
+                color: #777777;
+                overflow: elide;
+            }
+
+            // Start / Stop primary icon button
+            IconButton {
+                primary: !root.running;
+                danger: root.running;
+                filled-icon: true;
+                y: (parent.height - self.height) / 2;
+                tooltip: root.running ? "停止代理" : "启动代理";
+                icon-path: root.running
+                    ? "M7 7h10v10H7z"
+                    : "M8 5v14l11-7z";
+                clicked => { root.toggle-running(!root.running); }
+                hover-changed(h, t, x, y, w, bh) => { root.update-tooltip(h, t, x, y, w, bh); }
+            }
+        }
+    }
+
+    // Settings overlay dialog
+    if root.show-settings: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000038;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 460px;
+            height: 432px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #0000002b;
+
+            VerticalBox {
+                padding: 22px;
+                spacing: 12px;
+
+                Text {
+                    text: "设置";
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                }
+
+                CheckBox {
+                    text: "关闭窗口时最小化到系统托盘";
+                    checked <=> root.draft-minimize-to-tray;
+                }
+
+                CheckBox {
+                    text: "启动软件时自动拉起上次运行的代理";
+                    checked <=> root.draft-auto-start-proxy;
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    Text {
+                        text: "混合代理端口";
+                        vertical-alignment: center;
+                        width: 120px;
+                        color: Palette.foreground;
+                    }
+                    LineEdit {
+                        text <=> root.draft-mixed-port;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    Text {
+                        text: "Clash API 端口";
+                        vertical-alignment: center;
+                        width: 120px;
+                        color: Palette.foreground;
+                    }
+                    LineEdit {
+                        text <=> root.draft-api-port;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    Text {
+                        text: "分流模式";
+                        vertical-alignment: center;
+                        width: 120px;
+                        color: Palette.foreground;
+                    }
+                    ComboBox {
+                        model: ["规则分流（国内直连）", "全局代理", "直连模式"];
+                        current-index <=> root.draft-mode-index;
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    Text {
+                        text: "网络服务名";
+                        vertical-alignment: center;
+                        width: 120px;
+                        color: Palette.foreground;
+                    }
+                    LineEdit {
+                        text <=> root.draft-network-service;
+                        placeholder-text: "例如 Wi-Fi 或 Ethernet";
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        text: "sing-box 内核";
+                        vertical-alignment: center;
+                        width: 120px;
+                        color: Palette.foreground;
+                    }
+                    Text {
+                        text: root.core-status-text;
+                        vertical-alignment: center;
+                        font-size: 12px;
+                        color: #777777;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Button {
+                        text: "下载/更新";
+                        clicked => {
+                            root.show-settings = false;
+                            root.redownload-core();
+                        }
+                    }
+                }
+
+                if root.settings-error != "": Text {
+                    text: root.settings-error;
+                    color: #dc2626;
+                    font-size: 12px;
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "取消";
+                        clicked => {
+                            root.settings-error = "";
+                            root.show-settings = false;
+                        }
+                    }
+                    Button {
+                        text: "保存";
+                        primary: true;
+                        clicked => { root.save-settings(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // Node viewer/editor overlay dialog
+    if root.show-node-editor: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000038;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 580px;
+            height: 460px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #0000002b;
+
+            VerticalBox {
+                padding: 22px;
+                spacing: 10px;
+
+                Text {
+                    text: "查看 / 编辑节点";
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        text: "节点名称";
+                        vertical-alignment: center;
+                        width: 72px;
+                        color: Palette.foreground;
+                    }
+                    LineEdit {
+                        text <=> root.draft-node-name;
                         horizontal-stretch: 1;
                     }
                     Text {
-                        text: node.detail;
+                        text: "协议";
                         vertical-alignment: center;
-                        color: #888;
+                        width: 40px;
+                        color: Palette.foreground;
+                    }
+                    LineEdit {
+                        text <=> root.draft-node-protocol;
+                        width: 120px;
                     }
                 }
-                TouchArea {
-                    clicked => {
-                        root.selected-node = index;
-                        root.select-node(index);
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        text: "服务器";
+                        vertical-alignment: center;
+                        width: 72px;
+                        color: Palette.foreground;
+                    }
+                    LineEdit {
+                        text <=> root.draft-node-server;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: "端口";
+                        vertical-alignment: center;
+                        width: 40px;
+                        color: Palette.foreground;
+                    }
+                    LineEdit {
+                        text <=> root.draft-node-port;
+                        width: 120px;
+                    }
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Text {
+                        text: "分组";
+                        vertical-alignment: center;
+                        width: 72px;
+                        color: Palette.foreground;
+                    }
+                    LineEdit {
+                        text <=> root.draft-node-group;
+                        placeholder-text: "本地 或 订阅分组名";
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                Text {
+                    text: "sing-box 出站配置（JSON）";
+                    color: Palette.foreground;
+                    font-size: 12px;
+                }
+
+                TextEdit {
+                    text <=> root.draft-node-json;
+                    vertical-stretch: 1;
+                }
+
+                if root.node-editor-error != "": Text {
+                    text: root.node-editor-error;
+                    color: #dc2626;
+                    font-size: 12px;
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Button {
+                        text: "删除节点";
+                        clicked => { root.delete-editing-node(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "取消";
+                        clicked => {
+                            root.node-editor-error = "";
+                            root.show-node-editor = false;
+                        }
+                    }
+                    Button {
+                        text: "保存";
+                        primary: true;
+                        clicked => { root.save-node-editor(); }
                     }
                 }
             }
         }
+    }
 
-        HorizontalBox {
-            CheckBox {
-                text: "系统代理";
-                checked <=> root.system-proxy;
+    // Logs overlay dialog
+    if root.show-logs: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000038;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 680px;
+            height: 460px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #0000002b;
+
+            VerticalBox {
+                padding: 22px;
+                spacing: 10px;
+
+                Text {
+                    text: "运行日志";
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                }
+
+                TextEdit {
+                    text: root.log-text;
+                    read-only: true;
+                    vertical-stretch: 1;
+                }
+
+                HorizontalBox {
+                    padding: 0px;
+                    spacing: 8px;
+                    Button {
+                        text: "清空日志";
+                        clicked => { root.clear-logs(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "关闭";
+                        primary: true;
+                        clicked => { root.show-logs = false; }
+                    }
+                }
             }
-            CheckBox {
-                text: "TUN 模式（需管理员权限）";
-                checked <=> root.tun-mode;
+        }
+    }
+
+    // Core download progress overlay dialog
+    if root.show-core-download: Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        background: #00000040;
+
+        TouchArea {}
+
+        Rectangle {
+            width: 420px;
+            height: 196px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: Palette.background;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #0000002b;
+
+            VerticalLayout {
+                padding: 22px;
+                spacing: 12px;
+
+                Text {
+                    text: "下载代理内核";
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                }
+
+                Text {
+                    text: root.core-download-stage;
+                    font-size: 12px;
+                    color: #666666;
+                    overflow: elide;
+                }
+
+                // Rounded progress track
+                Rectangle {
+                    height: 8px;
+                    border-radius: 4px;
+                    background: #88888822;
+                    clip: true;
+
+                    Rectangle {
+                        x: 0;
+                        y: 0;
+                        height: parent.height;
+                        border-radius: 4px;
+                        background: #0f766e;
+                        width: parent.width * max(0.0, min(1.0, root.core-download-progress));
+                    }
+                }
+
+                HorizontalLayout {
+                    Text {
+                        text: root.core-download-detail;
+                        font-size: 11.5px;
+                        color: #777777;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: Math.round(max(0.0, min(1.0, root.core-download-progress)) * 100) + "%";
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        color: #0f766e;
+                    }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "取消";
+                        clicked => { root.cancel-core-download(); }
+                    }
+                }
             }
-            Rectangle { horizontal-stretch: 1; }
-            Text {
-                text: root.status;
-                vertical-alignment: center;
-                color: #888;
-            }
-            Button {
-                text: root.running ? "停止" : "启动";
-                primary: true;
-                clicked => { root.toggle-running(!root.running); }
-            }
+        }
+    }
+
+    // Floating tooltip rendered at window root so it is never clipped by ListView
+    if root.hover-hint != "" && !root.show-settings && !root.show-node-editor && !root.show-logs && !root.show-core-download: Rectangle {
+        property <length> desired-x: root.tooltip-x + root.tooltip-w / 2 - self.width / 2;
+        x: max(8px, min(root.width - self.width - 8px, self.desired-x));
+        y: root.tooltip-y + root.tooltip-h + 32px > root.height
+            ? root.tooltip-y - self.height - 6px
+            : root.tooltip-y + root.tooltip-h + 6px;
+        width: tip-text.preferred-width + 16px;
+        height: 24px;
+        border-radius: 6px;
+        background: #1e293be8;
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: #00000028;
+
+        tip-text := Text {
+            text: root.hover-hint;
+            font-size: 11px;
+            color: white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 }
